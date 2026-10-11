@@ -24,9 +24,6 @@ type Target struct {
 	// Mode is "link" (symlink to the hub's copy) or "copy". Remote targets
 	// always copy.
 	Mode string `json:"mode"`
-	// Agents installs into .agents/skills, Claude into .claude/skills.
-	Agents bool `json:"agents"`
-	Claude bool `json:"claude"`
 }
 
 // LocalSource is a folder of the user's own skills that the hub reads in place.
@@ -88,7 +85,7 @@ func loadConfig() (*Config, error) {
 	}
 	if !hasLocalGlobal {
 		cfg.Targets = append([]Target{{
-			ID: localGlobalID, Name: "全局", Global: true, Mode: "link", Agents: true, Claude: true,
+			ID: localGlobalID, Name: "全局", Global: true, Mode: "link",
 		}}, cfg.Targets...)
 	}
 	return cfg, nil

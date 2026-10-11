@@ -69,8 +69,8 @@ func TestInstallCopyAndLink(t *testing.T) {
 	proj := t.TempDir()
 
 	// Copy mode: .agents holds the copy, .claude a relative link to it.
-	target := &Target{ID: "p", Path: proj, Mode: "copy", Agents: true, Claude: true}
-	if err := installSkills(ctx, target, skills); err != nil {
+	target := &Target{ID: "p", Path: proj, Mode: "copy"}
+	if err := installSkills(ctx, target, skills, true, true); err != nil {
 		t.Fatal(err)
 	}
 	items, err := scanTarget(ctx, target, skills)
@@ -109,7 +109,7 @@ func TestInstallCopyAndLink(t *testing.T) {
 	if got := find(items, "alpha").Trigger; got != "auto" {
 		t.Errorf("alpha trigger: %q", got)
 	}
-	if err := installSkills(ctx, target, skills); err != nil {
+	if err := installSkills(ctx, target, skills, true, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,7 +133,7 @@ func TestInstallCopyAndLink(t *testing.T) {
 
 	// Link mode replaces the copies with symlinks to the hub's skills.
 	target.Mode = "link"
-	if err := installSkills(ctx, target, skills[:1]); err != nil {
+	if err := installSkills(ctx, target, skills[:1], true, true); err != nil {
 		t.Fatal(err)
 	}
 	items, _ = scanTarget(ctx, target, skills)
@@ -165,8 +165,8 @@ func TestSourceInsideTarget(t *testing.T) {
 	if len(skills) != 1 {
 		t.Fatalf("got %d skills", len(skills))
 	}
-	target := &Target{ID: "p", Path: proj, Mode: "link", Agents: true, Claude: true}
-	if err := installSkills(ctx, target, skills); err != nil {
+	target := &Target{ID: "p", Path: proj, Mode: "link"}
+	if err := installSkills(ctx, target, skills, true, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(proj, agentsSub, "own", "SKILL.md")); err != nil {
@@ -198,8 +198,8 @@ func TestRemote(t *testing.T) {
 	}
 	defer runScript(ctx, host, "rm -rf "+shq(dir), nil)
 
-	target := &Target{ID: "r", Host: host, Path: dir, Mode: "copy", Agents: true, Claude: true}
-	if err := installSkills(ctx, target, skills); err != nil {
+	target := &Target{ID: "r", Host: host, Path: dir, Mode: "copy"}
+	if err := installSkills(ctx, target, skills, true, true); err != nil {
 		t.Fatal(err)
 	}
 	items, err := scanTarget(ctx, target, skills)
@@ -288,5 +288,42 @@ func TestTriggerOverride(t *testing.T) {
 	yaml, _ = os.ReadFile(filepath.Join(beta, "agents", "openai.yaml"))
 	if string(yaml) != "policy:\n  allow_implicit_invocation: false\ninterface:\n  display_name: x" {
 		t.Errorf("openai.yaml with empty policy: %q", yaml)
+	}
+}
+
+// The directories are chosen per install, and a refresh keeps each skill
+// where it is.
+func TestInstallDirs(t *testing.T) {
+	ctx := context.Background()
+	cfg, _ := fixture(t)
+	proj := t.TempDir()
+	cfg.Targets = []Target{{ID: "p", Path: proj, Mode: "copy"}}
+	h := &Hub{cfg: cfg}
+
+	if err := h.Install(ctx, "p", []string{"alpha"}, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Install(ctx, "p", []string{"beta"}, true, true); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		items := h.ScanTarget(ctx, "p").Items
+		if it := find(items, "alpha"); it == nil || it.State != "synced" || it.Agents != "" || it.Claude != "copy" {
+			t.Errorf("alpha: %+v", it)
+		}
+		if it := find(items, "beta"); it == nil || it.State != "synced" || it.Agents != "copy" || it.Claude != "alias" {
+			t.Errorf("beta: %+v", it)
+		}
+	}
+	check()
+
+	write(t, filepath.Join(cfg.StorePath, agentsSub, "alpha", "SKILL.md"), "---\nname: alpha\n---\nv2")
+	if err := h.Install(ctx, "p", []string{"alpha", "beta"}, false, false); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if err := h.Install(ctx, "p", []string{"gamma"}, false, false); err == nil {
+		t.Error("refreshed a skill that is not installed")
 	}
 }

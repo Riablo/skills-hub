@@ -26,7 +26,7 @@ type Installed struct {
 	// State is how the entry relates to the hub's skill of that name:
 	//   linked    a symlink to the hub's skill, always current
 	//   synced    a copy with the same contents
-	//   outdated  a copy that differs, or one missing from an enabled directory
+	//   outdated  a copy that differs
 	//   conflict  the name is a hub skill's, but the entry links elsewhere
 	//   foreign   the hub has no skill of that name
 	State string `json:"state"`
@@ -273,10 +273,6 @@ func scanTarget(ctx context.Context, t *Target, skills []Skill) ([]Installed, er
 				}
 			}
 		}
-		if (t.Agents && !hasA) || (t.Claude && !hasC) {
-			states = append(states, "outdated")
-		}
-
 		switch {
 		case skill == nil:
 			it.State = "foreign"
@@ -312,11 +308,11 @@ func sameDir(a, b string) bool {
 	return err1 == nil && err2 == nil && ra == rb
 }
 
-// installSkills puts the skills into the target, replacing entries of the
-// same names.
-func installSkills(ctx context.Context, t *Target, skills []Skill) error {
-	if !t.Agents && !t.Claude {
-		return errors.New("这个目标没有启用任何 skills 目录")
+// installSkills puts the skills into the target's .agents/skills, its
+// .claude/skills or both, replacing entries of the same names.
+func installSkills(ctx context.Context, t *Target, skills []Skill, agents, claude bool) error {
+	if !agents && !claude {
+		return errors.New("没有选择要安装到的 skills 目录")
 	}
 	for _, s := range skills {
 		if !validName(s.Name) {
@@ -324,7 +320,7 @@ func installSkills(ctx context.Context, t *Target, skills []Skill) error {
 		}
 	}
 	if t.Host != "" {
-		return installRemote(ctx, t, skills)
+		return installRemote(ctx, t, skills, agents, claude)
 	}
 
 	base := localBase(t)
@@ -358,20 +354,20 @@ func installSkills(ctx context.Context, t *Target, skills []Skill) error {
 	for _, s := range skills {
 		var err error
 		if t.Mode == "link" {
-			if t.Agents {
+			if agents {
 				err = place(s, agentsSub, link(s.Path))
 			}
-			if err == nil && t.Claude {
+			if err == nil && claude {
 				err = place(s, claudeSub, link(s.Path))
 			}
 		} else {
 			cp := func(dst string) error { return copySkill(s.Path, dst) }
 			switch {
-			case t.Agents && t.Claude:
+			case agents && claude:
 				if err = place(s, agentsSub, cp); err == nil {
 					err = place(s, claudeSub, link(filepath.Join("..", "..", agentsSub, s.Name)))
 				}
-			case t.Agents:
+			case agents:
 				err = place(s, agentsSub, cp)
 			default:
 				err = place(s, claudeSub, cp)
@@ -384,7 +380,7 @@ func installSkills(ctx context.Context, t *Target, skills []Skill) error {
 	return nil
 }
 
-func installRemote(ctx context.Context, t *Target, skills []Skill) error {
+func installRemote(ctx context.Context, t *Target, skills []Skill, agents, claude bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
@@ -394,14 +390,14 @@ func installRemote(ctx context.Context, t *Target, skills []Skill) error {
 	}
 	list := strings.Join(names, " ")
 	primary := agentsSub
-	if !t.Agents {
+	if !agents {
 		primary = claudeSub
 	}
 	script := "set -e\nB=" + shellBase(t) + "\n" +
 		`[ -d "$B" ] || { echo "目录不存在: $B" >&2; exit 1; }` + "\n" +
 		`P="$B/` + primary + `"; mkdir -p "$P"; cd "$P"` + "\n" +
 		"rm -rf -- " + list + "\ntar -xf -\n"
-	if t.Agents && t.Claude {
+	if agents && claude {
 		script += `C="$B/` + claudeSub + `"; mkdir -p "$C"` + "\n" +
 			"for n in " + list + `; do rm -rf -- "$C/$n"; ln -s "../../` + agentsSub + `/$n" "$C/$n"; done` + "\n"
 	}

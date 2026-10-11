@@ -91,8 +91,10 @@ func (h *Hub) ScanTarget(ctx context.Context, id string) TargetStatus {
 	return st
 }
 
-// Install installs or refreshes the named skills in a target.
-func (h *Hub) Install(ctx context.Context, targetID string, names []string) error {
+// Install installs the named skills into a target's .agents/skills, its
+// .claude/skills or both. With neither, each skill is refreshed in the
+// directories it is already installed in.
+func (h *Hub) Install(ctx context.Context, targetID string, names []string, agents, claude bool) error {
 	cfg, skills := h.snapshot()
 	t := cfg.target(targetID)
 	if t == nil {
@@ -112,7 +114,29 @@ func (h *Hub) Install(ctx context.Context, targetID string, names []string) erro
 			return fmt.Errorf("技能 %q 不在仓库中", n)
 		}
 	}
-	return installSkills(ctx, t, picked)
+	if agents || claude {
+		return installSkills(ctx, t, picked, agents, claude)
+	}
+	items, err := scanTarget(ctx, t, skills)
+	if err != nil {
+		return err
+	}
+	type dirs struct{ agents, claude bool }
+	byDirs := map[dirs][]Skill{}
+	for _, s := range picked {
+		i := slices.IndexFunc(items, func(it Installed) bool { return it.Name == s.Name })
+		if i < 0 {
+			return fmt.Errorf("技能 %q 没有安装在这里", s.Name)
+		}
+		d := dirs{items[i].Agents != "", items[i].Claude != ""}
+		byDirs[d] = append(byDirs[d], s)
+	}
+	for d, list := range byDirs {
+		if err := installSkills(ctx, t, list, d.agents, d.claude); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Uninstall removes the named skills from a target.
@@ -131,7 +155,7 @@ func (h *Hub) AddProject(ctx context.Context, host, path, name string) (Target, 
 	if path == "" {
 		return Target{}, errors.New("请填写项目路径")
 	}
-	t := Target{ID: newID(), Name: name, Host: host, Path: path, Mode: "copy", Agents: true, Claude: true}
+	t := Target{ID: newID(), Name: name, Host: host, Path: path, Mode: "copy"}
 	if host == "" {
 		t.Path = expandHome(path)
 		if st, err := os.Stat(t.Path); err != nil || !st.IsDir() {
@@ -171,7 +195,7 @@ func (h *Hub) AddHost(ctx context.Context, host string) (Target, error) {
 	if _, err := runScript(ctx, host, "true", nil); err != nil {
 		return Target{}, fmt.Errorf("无法连接 %s: %w", host, err)
 	}
-	t := Target{ID: newID(), Name: "全局", Host: host, Global: true, Mode: "copy", Agents: true, Claude: true}
+	t := Target{ID: newID(), Name: "全局", Host: host, Global: true, Mode: "copy"}
 	err := h.update(func(cfg *Config) error {
 		for _, o := range cfg.Targets {
 			if o.Global && o.Host == host {
@@ -184,7 +208,7 @@ func (h *Hub) AddHost(ctx context.Context, host string) (Target, error) {
 	return t, err
 }
 
-// UpdateTarget changes a target's name, install mode and directories.
+// UpdateTarget changes a target's name and install mode.
 func (h *Hub) UpdateTarget(t Target) error {
 	if t.Mode != "link" && t.Mode != "copy" {
 		return errors.New("无效的安装方式")
@@ -200,7 +224,7 @@ func (h *Hub) UpdateTarget(t Target) error {
 		if name := strings.TrimSpace(t.Name); name != "" {
 			cur.Name = name
 		}
-		cur.Mode, cur.Agents, cur.Claude = t.Mode, t.Agents, t.Claude
+		cur.Mode = t.Mode
 		return nil
 	})
 }
@@ -519,9 +543,10 @@ func (h *Hub) StoreUpdate(ctx context.Context, names []string, log *mygo.Channel
 	return h.stream(ctx, log, "npx", append(args, "-p", "-y")...)
 }
 
-// StoreRemove deletes the named skills from the store. Copies and links in
-// targets are not touched.
-func (h *Hub) StoreRemove(ctx context.Context, names []string, log *mygo.Channel[string]) error {
+// StoreRemove deletes the named skills from the store, along with the links
+// to them in targets, which would dangle. With copies, the copies installed
+// in targets are deleted too.
+func (h *Hub) StoreRemove(ctx context.Context, names []string, copies bool, log *mygo.Channel[string]) error {
 	args := []string{"-y", "skills", "remove"}
 	for _, n := range names {
 		if !validName(n) || strings.HasPrefix(n, "-") {
@@ -529,6 +554,7 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, log *mygo.Channel
 		}
 		args = append(args, n)
 	}
+	installed := h.installedIn(ctx, names, copies, log)
 	err := h.stream(ctx, log, "npx", append(args, "-y")...)
 	// Whatever the CLI did, the directories must be gone.
 	h.mu.Lock()
@@ -538,6 +564,21 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, log *mygo.Channel
 		if rmErr := os.RemoveAll(filepath.Join(store, agentsSub, n)); rmErr != nil && err == nil {
 			err = rmErr
 		}
+	}
+	cfg, skills := h.snapshot()
+	for id, list := range installed {
+		t := cfg.target(id)
+		if t == nil {
+			continue
+		}
+		if rmErr := uninstallSkills(ctx, t, list, skills); rmErr != nil {
+			log.Send(fmt.Sprintf("从「%s」删除失败: %v", targetLabel(t), rmErr))
+			if err == nil {
+				err = rmErr
+			}
+			continue
+		}
+		log.Send(fmt.Sprintf("已从「%s」删除 %s", targetLabel(t), strings.Join(list, "、")))
 	}
 	if err == nil {
 		err = h.update(func(cfg *Config) error {
@@ -549,4 +590,56 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, log *mygo.Channel
 		})
 	}
 	return err
+}
+
+func targetLabel(t *Target) string {
+	if t.Host != "" {
+		return t.Host + ":" + t.Name
+	}
+	return t.Name
+}
+
+// installedIn finds, by target ID, which of the named store skills each
+// target holds as links to the store, and as copies too when copies is set.
+// Targets that cannot be scanned are reported to log and left out.
+func (h *Hub) installedIn(ctx context.Context, names []string, copies bool, log *mygo.Channel[string]) map[string][]string {
+	cfg, skills := h.snapshot()
+	inStore := map[string]bool{}
+	for _, s := range skills {
+		if s.Origin == "store" && !s.Conflict && slices.Contains(names, s.Name) {
+			inStore[s.Name] = true
+		}
+	}
+	type result struct {
+		items []Installed
+		err   error
+	}
+	results := make([]result, len(cfg.Targets))
+	var wg sync.WaitGroup
+	for i := range cfg.Targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i].items, results[i].err = scanTarget(ctx, &cfg.Targets[i], skills)
+		}()
+	}
+	wg.Wait()
+
+	out := map[string][]string{}
+	for i, r := range results {
+		t := &cfg.Targets[i]
+		if r.err != nil {
+			log.Send(fmt.Sprintf("跳过「%s」: %v", targetLabel(t), r.err))
+			continue
+		}
+		for _, it := range r.items {
+			if !inStore[it.Name] || it.State == "conflict" {
+				continue
+			}
+			if isCopy := it.Agents == "copy" || it.Claude == "copy"; !isCopy || copies {
+				out[t.ID] = append(out[t.ID], it.Name)
+			}
+		}
+	}
+	return out
 }

@@ -26,7 +26,7 @@ export interface Installed {
    * State is how the entry relates to the hub's skill of that name:
    *   linked    a symlink to the hub's skill, always current
    *   synced    a copy with the same contents
-   *   outdated  a copy that differs, or one missing from an enabled directory
+   *   outdated  a copy that differs
    *   conflict  the name is a hub skill's, but the entry links elsewhere
    *   foreign   the hub has no skill of that name
    */
@@ -121,9 +121,6 @@ export interface Target {
    * always copy.
    */
   mode: string;
-  /** Agents installs into .agents/skills, Claude into .claude/skills. */
-  agents: boolean;
-  claude: boolean;
 }
 
 /** TargetStatus is the result of scanning a target. */
@@ -167,9 +164,13 @@ export const Hub = {
   addSource(path: string): Promise<void> {
     return call("Hub.AddSource", path);
   },
-  /** Install installs or refreshes the named skills in a target. */
-  install(targetID: string, names: string[]): Promise<void> {
-    return call("Hub.Install", targetID, names);
+  /**
+   * Install installs the named skills into a target's .agents/skills, its
+   * .claude/skills or both. With neither, each skill is refreshed in the
+   * directories it is already installed in.
+   */
+  install(targetID: string, names: string[], agents: boolean, claude: boolean): Promise<void> {
+    return call("Hub.Install", targetID, names, agents, claude);
   },
   /** OpenPath opens a file or directory of this machine with its default app. */
   openPath(path: string): Promise<void> {
@@ -238,11 +239,12 @@ export const Hub = {
     return call("Hub.StoreInstall", spec, group, log);
   },
   /**
-   * StoreRemove deletes the named skills from the store. Copies and links in
-   * targets are not touched.
+   * StoreRemove deletes the named skills from the store, along with the links
+   * to them in targets, which would dangle. With copies, the copies installed
+   * in targets are deleted too.
    */
-  storeRemove(names: string[], log: Channel<string>): Promise<void> {
-    return call("Hub.StoreRemove", names, log);
+  storeRemove(names: string[], copies: boolean, log: Channel<string>): Promise<void> {
+    return call("Hub.StoreRemove", names, copies, log);
   },
   /**
    * StoreUpdate updates the named store skills to their latest versions, or
@@ -255,7 +257,7 @@ export const Hub = {
   uninstall(targetID: string, names: string[]): Promise<void> {
     return call("Hub.Uninstall", targetID, names);
   },
-  /** UpdateTarget changes a target's name, install mode and directories. */
+  /** UpdateTarget changes a target's name and install mode. */
   updateTarget(t: Target): Promise<void> {
     return call("Hub.UpdateTarget", t);
   },

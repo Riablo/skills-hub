@@ -53,6 +53,37 @@ function toggled<T>(set: Set<T>, items: T[], on: boolean): Set<T> {
   return next;
 }
 
+/** Which skills directories of a target an install goes into. */
+type Dirs = { agents: boolean; claude: boolean };
+
+/** Refreshes each skill in the directories it is already installed in. */
+const SAME_DIRS: Dirs = { agents: false, claude: false };
+
+/** The directories to install into, starting from the last ones chosen. */
+function useDirs(): [Dirs, (next: Dirs) => void] {
+  const [dirs, setDirs] = useState<Dirs>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("installDirs") ?? "null");
+      if (saved && (saved.agents || saved.claude)) return { agents: !!saved.agents, claude: !!saved.claude };
+    } catch {}
+    return { agents: true, claude: true };
+  });
+  return [
+    dirs,
+    (next) => {
+      setDirs(next);
+      try {
+        localStorage.setItem("installDirs", JSON.stringify(next));
+      } catch {}
+    },
+  ];
+}
+
+/** Whether an installed skill is a copy, rather than links to the hub's. */
+function isCopy(it: Installed): boolean {
+  return it.agents === "copy" || it.claude === "copy";
+}
+
 /** Targets by machine: this one first, each with its global skills first. */
 function byHost(targets: Target[]): [string, Target[]][] {
   const hosts = [...new Set(["", ...targets.map((t) => t.host)])];
@@ -358,6 +389,25 @@ function ModeTag({ target }: { target: Target }) {
   );
 }
 
+function DirsPicker(props: { dirs: Dirs; onChange: (next: Dirs) => void }) {
+  const { dirs } = props;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="label">安装到</div>
+      <div className="flex flex-wrap gap-2">
+        <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
+          <Check checked={dirs.agents} onChange={(on) => props.onChange({ ...dirs, agents: on })} />
+          .agents/skills
+        </label>
+        <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
+          <Check checked={dirs.claude} onChange={(on) => props.onChange({ ...dirs, claude: on })} />
+          .claude/skills
+        </label>
+      </div>
+    </div>
+  );
+}
+
 function GroupTile({ name }: { name: string }) {
   const t = tile(name);
   return (
@@ -429,6 +479,7 @@ type Modal =
   | { kind: "installTo"; names: string[] }
   | { kind: "addSkills"; target: Target }
   | { kind: "storeInstall" }
+  | { kind: "storeRemove"; names: string[] }
   | { kind: "add" }
   | { kind: "settings" }
   | { kind: "group"; names: string[]; current: string }
@@ -518,12 +569,12 @@ export function App() {
   );
 
   const installTo = useCallback(
-    (targetIds: string[], names: string[]) =>
+    (targetIds: string[], names: string[], dirs: Dirs) =>
       run(`正在安装 ${names.length} 个技能…`, async () => {
         const errors: string[] = [];
         for (const id of targetIds) {
           try {
-            await Hub.install(id, names);
+            await Hub.install(id, names, dirs.agents, dirs.claude);
           } catch (err) {
             const t = state?.config.targets.find((t) => t.id === id);
             errors.push(`${t ? targetLabel(t) : id}: ${errorText(err)}`);
@@ -566,7 +617,7 @@ export function App() {
       const errors: string[] = [];
       for (const o of outdated) {
         try {
-          await Hub.install(o.t.id, o.names);
+          await Hub.install(o.t.id, o.names, false, false);
         } catch (err) {
           errors.push(`${targetLabel(o.t)}: ${errorText(err)}`);
         }
@@ -652,7 +703,7 @@ export function App() {
             status={statuses[current.id]}
             scanning={scanning.has(current.id)}
             onRescan={() => scan([current.id])}
-            onInstall={(names) => installTo([current.id], names)}
+            onInstall={(names) => installTo([current.id], names, SAME_DIRS)}
             onUninstall={(names) =>
               confirm(`从「${targetLabel(current)}」删除 ${names.length} 个技能？`, names.join("、"), "删除", () => void uninstall(current.id, names))
             }
@@ -687,14 +738,7 @@ export function App() {
             onStoreUpdate={(names) =>
               runTask(names.length ? `更新 ${names.length} 个技能` : "更新全部技能", (log) => Hub.storeUpdate(names, log))
             }
-            onStoreRemove={(names) =>
-              confirm(
-                `从仓库删除 ${names.length} 个技能？`,
-                `${names.join("、")}\n\n链接到全局的会随之失效；已经复制到项目里的不受影响。`,
-                "删除",
-                () => void runTask(`删除 ${names.length} 个技能`, (log) => Hub.storeRemove(names, log)),
-              )
-            }
+            onStoreRemove={(names) => setModal({ kind: "storeRemove", names })}
             onGroup={(names) => setModal({ kind: "group", names, current: names.length === 1 ? (config.groups[names[0]!] ?? "") : "" })}
             onTrigger={(names, mode) =>
               run("", async () => {
@@ -734,9 +778,9 @@ export function App() {
           statuses={statuses}
           pathOf={pathOf}
           onClose={() => setModal(null)}
-          onInstall={(ids) => {
+          onInstall={(ids, dirs) => {
             setModal(null);
-            void installTo(ids, modal.names);
+            void installTo(ids, modal.names, dirs);
           }}
         />
       )}
@@ -746,9 +790,21 @@ export function App() {
           skills={skills}
           status={statuses[modal.target.id]}
           onClose={() => setModal(null)}
-          onInstall={(names) => {
+          onInstall={(names, dirs) => {
             setModal(null);
-            void installTo([modal.target.id], names);
+            void installTo([modal.target.id], names, dirs);
+          }}
+        />
+      )}
+      {modal?.kind === "storeRemove" && (
+        <StoreRemoveDialog
+          names={modal.names}
+          targets={targets}
+          statuses={statuses}
+          onClose={() => setModal(null)}
+          onRemove={(copies) => {
+            setModal(null);
+            void runTask(`删除 ${modal.names.length} 个技能`, (log) => Hub.storeRemove(modal.names, copies, log));
           }}
         />
       )}
@@ -958,7 +1014,7 @@ function SkillsView(props: {
   const { skills, targets, statuses } = props;
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState(""); // one of FILTERS
 
   // Where each skill is installed.
@@ -980,7 +1036,7 @@ function SkillsView(props: {
   const pickedStore = picked.filter((n) => byName.get(n)!.origin === "store");
   const groups = groupSkills(skills.filter((s) => matches(s, query) && inFilter(s, filter)));
   const allGroups = [...new Set(skills.map((s) => s.group))];
-  const anyOpen = allGroups.some((g) => !collapsed.has(g));
+  const anyOpen = allGroups.some((g) => expanded.has(g));
 
   return (
     <>
@@ -1027,7 +1083,7 @@ function SkillsView(props: {
           ))}
         </div>
         <div className="flex-1" />
-        <button className="btn btn-ghost" onClick={() => setCollapsed(anyOpen ? new Set(allGroups) : new Set())}>
+        <button className="btn btn-ghost" onClick={() => setExpanded(anyOpen ? new Set() : new Set(allGroups))}>
           <Icon name="fold" size={14} />
           {anyOpen ? "全部收起" : "全部展开"}
         </button>
@@ -1058,10 +1114,10 @@ function SkillsView(props: {
           const storeNames = list.filter((s) => !s.conflict && s.origin === "store").map((s) => s.name);
           const installed = names.filter((n) => installedIn.has(n)).length;
           const local = list.every((s) => s.origin === "local");
-          const open = !collapsed.has(group) || query.trim() !== "";
+          const open = expanded.has(group) || query.trim() !== "";
           return (
             <section key={group} className="card shrink-0">
-              <div className="flex h-[46px] items-center gap-2.5 pr-3 pl-3.5" onClick={() => setCollapsed(toggled(collapsed, [group], open))}>
+              <div className="flex h-[46px] items-center gap-2.5 pr-3 pl-3.5" onClick={() => setExpanded(toggled(expanded, [group], !open))}>
                 <Check
                   label="选择整组"
                   checked={names.length > 0 && count === names.length}
@@ -1300,19 +1356,6 @@ function TargetView(props: {
               </button>
             </div>
           </div>
-          <div className="flex flex-col gap-1.5">
-            <div className="label">安装到</div>
-            <div className="flex flex-wrap gap-2">
-              <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
-                <Check checked={t.agents} onChange={(on) => props.onChange({ ...t, agents: on })} />
-                .agents/skills
-              </label>
-              <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
-                <Check checked={t.claude} onChange={(on) => props.onChange({ ...t, claude: on })} />
-                .claude/skills
-              </label>
-            </div>
-          </div>
           <div className="flex-[1_1_40px]" />
           <dl className="m-0 flex gap-[22px]">
             {stats.map(([n, label, color]) => (
@@ -1410,9 +1453,10 @@ function InstallToDialog(props: {
   statuses: Statuses;
   pathOf: (t: Target) => string;
   onClose: () => void;
-  onInstall: (targetIds: string[]) => void;
+  onInstall: (targetIds: string[], dirs: Dirs) => void;
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [dirs, setDirs] = useDirs();
   return (
     <Dialog
       title={`安装 ${props.names.length} 个技能到…`}
@@ -1434,7 +1478,11 @@ function InstallToDialog(props: {
           <button className="btn" onClick={props.onClose}>
             取消
           </button>
-          <button className="btn btn-primary px-4" disabled={picked.size === 0} onClick={() => props.onInstall([...picked])}>
+          <button
+            className="btn btn-primary px-4"
+            disabled={picked.size === 0 || (!dirs.agents && !dirs.claude)}
+            onClick={() => props.onInstall([...picked], dirs)}
+          >
             安装
           </button>
         </>
@@ -1475,6 +1523,7 @@ function InstallToDialog(props: {
             </div>
           </div>
         ))}
+        <DirsPicker dirs={dirs} onChange={setDirs} />
       </div>
     </Dialog>
   );
@@ -1485,9 +1534,10 @@ function AddSkillsDialog(props: {
   skills: Skill[];
   status: TargetStatus | undefined;
   onClose: () => void;
-  onInstall: (names: string[]) => void;
+  onInstall: (names: string[], dirs: Dirs) => void;
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [dirs, setDirs] = useDirs();
   const installed = new Map((props.status?.items ?? []).map((i) => [i.name, i]));
   return (
     <Dialog
@@ -1502,13 +1552,70 @@ function AddSkillsDialog(props: {
           <button className="btn" onClick={props.onClose}>
             取消
           </button>
-          <button className="btn btn-primary px-4" disabled={picked.size === 0} onClick={() => props.onInstall([...picked])}>
+          <button
+            className="btn btn-primary px-4"
+            disabled={picked.size === 0 || (!dirs.agents && !dirs.claude)}
+            onClick={() => props.onInstall([...picked], dirs)}
+          >
             安装 {picked.size || ""}
           </button>
         </>
       }
     >
-      <SkillPicker skills={props.skills} selected={picked} onChange={setPicked} installed={installed} />
+      <div className="flex flex-col gap-3.5">
+        <SkillPicker skills={props.skills} selected={picked} onChange={setPicked} installed={installed} />
+        <DirsPicker dirs={dirs} onChange={setDirs} />
+      </div>
+    </Dialog>
+  );
+}
+
+function StoreRemoveDialog(props: {
+  names: string[];
+  targets: Target[];
+  statuses: Statuses;
+  onClose: () => void;
+  onRemove: (copies: boolean) => void;
+}) {
+  const [copies, setCopies] = useState(false);
+  // Targets holding one of the skills, as links to the store or as copies.
+  const holding = (copy: boolean) =>
+    props.targets
+      .filter((t) =>
+        (props.statuses[t.id]?.items ?? []).some(
+          (i) => props.names.includes(i.name) && ["linked", "synced", "outdated"].includes(i.state) && isCopy(i) === copy,
+        ),
+      )
+      .map(targetLabel);
+  const linked = holding(false);
+  const copied = holding(true);
+  return (
+    <Dialog
+      title={`从仓库删除 ${props.names.length} 个技能？`}
+      onClose={props.onClose}
+      footer={
+        <>
+          <button className="btn" onClick={props.onClose}>
+            取消
+          </button>
+          <button className="btn btn-primary px-4" autoFocus onClick={() => props.onRemove(copies)}>
+            删除
+          </button>
+        </>
+      }
+    >
+      <div className="text-ink-2 flex flex-col gap-3">
+        <div className="selectable max-h-40 overflow-auto">{props.names.join("、")}</div>
+        {linked.length > 0 && <div>软链接会一并删除：{linked.join("、")}</div>}
+        {copied.length > 0 && (
+          <label className="flex items-start gap-2">
+            <span className="flex h-[1.5em] items-center">
+              <Check checked={copies} onChange={setCopies} />
+            </span>
+            <span>同时删除已复制到项目里的副本：{copied.join("、")}</span>
+          </label>
+        )}
+      </div>
     </Dialog>
   );
 }
