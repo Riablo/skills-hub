@@ -91,10 +91,10 @@ func (h *Hub) ScanTarget(ctx context.Context, id string) TargetStatus {
 	return st
 }
 
-// Install installs the named skills into a target's .agents/skills, its
-// .claude/skills or both. With neither, each skill is refreshed in the
-// directories it is already installed in.
-func (h *Hub) Install(ctx context.Context, targetID string, names []string, agents, claude bool) error {
+// Install installs the named skills into the chosen skills directories of a
+// target. With none, each skill is refreshed in the directories it is
+// already installed in.
+func (h *Hub) Install(ctx context.Context, targetID string, names []string, dirs Dirs) error {
 	cfg, skills := h.snapshot()
 	t := cfg.target(targetID)
 	if t == nil {
@@ -114,25 +114,24 @@ func (h *Hub) Install(ctx context.Context, targetID string, names []string, agen
 			return fmt.Errorf("技能 %q 不在仓库中", n)
 		}
 	}
-	if agents || claude {
-		return installSkills(ctx, t, picked, agents, claude)
+	if dirs.any() {
+		return installSkills(ctx, t, picked, dirs)
 	}
 	items, err := scanTarget(ctx, t, skills)
 	if err != nil {
 		return err
 	}
-	type dirs struct{ agents, claude bool }
-	byDirs := map[dirs][]Skill{}
+	byDirs := map[Dirs][]Skill{}
 	for _, s := range picked {
 		i := slices.IndexFunc(items, func(it Installed) bool { return it.Name == s.Name })
 		if i < 0 {
 			return fmt.Errorf("技能 %q 没有安装在这里", s.Name)
 		}
-		d := dirs{items[i].Agents != "", items[i].Claude != ""}
+		d := Dirs{items[i].Agents != "", items[i].Claude != "", items[i].Skills != ""}
 		byDirs[d] = append(byDirs[d], s)
 	}
 	for d, list := range byDirs {
-		if err := installSkills(ctx, t, list, d.agents, d.claude); err != nil {
+		if err := installSkills(ctx, t, list, d); err != nil {
 			return err
 		}
 	}
@@ -636,7 +635,7 @@ func (h *Hub) installedIn(ctx context.Context, names []string, copies bool, log 
 			if !inStore[it.Name] || it.State == "conflict" {
 				continue
 			}
-			if isCopy := it.Agents == "copy" || it.Claude == "copy"; !isCopy || copies {
+			if isCopy := it.Agents == "copy" || it.Claude == "copy" || it.Skills == "copy"; !isCopy || copies {
 				out[t.ID] = append(out[t.ID], it.Name)
 			}
 		}

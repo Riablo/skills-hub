@@ -19,6 +19,13 @@ export interface Config {
   triggers: Record<string, TriggerOverride>;
 }
 
+/** Dirs picks the skills directories of a target an install goes into. */
+export interface Dirs {
+  agents: boolean;
+  claude: boolean;
+  skills: boolean;
+}
+
 /** Installed describes one skill directory found in a target. */
 export interface Installed {
   name: string;
@@ -32,11 +39,12 @@ export interface Installed {
    */
   state: string;
   /**
-   * Agents and Claude tell what sits in each skills directory: "",
-   * "link", "copy", or "alias" for .claude's relative link to .agents.
+   * Agents, Claude and Skills tell what sits in each skills directory:
+   * "", "link", "copy", or "alias" for .claude's relative link to .agents.
    */
   agents: string;
   claude: string;
+  skills: string;
   /** LinkTo is where a symlink points. */
   linkTo: string;
   /**
@@ -165,12 +173,12 @@ export const Hub = {
     return call("Hub.AddSource", path);
   },
   /**
-   * Install installs the named skills into a target's .agents/skills, its
-   * .claude/skills or both. With neither, each skill is refreshed in the
-   * directories it is already installed in.
+   * Install installs the named skills into the chosen skills directories of a
+   * target. With none, each skill is refreshed in the directories it is
+   * already installed in.
    */
-  install(targetID: string, names: string[], agents: boolean, claude: boolean): Promise<void> {
-    return call("Hub.Install", targetID, names, agents, claude);
+  install(targetID: string, names: string[], dirs: Dirs): Promise<void> {
+    return call("Hub.Install", targetID, names, dirs);
   },
   /** OpenPath opens a file or directory of this machine with its default app. */
   openPath(path: string): Promise<void> {

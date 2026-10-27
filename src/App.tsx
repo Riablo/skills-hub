@@ -1,6 +1,6 @@
 import { Channel } from "mygo-runtime";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Hub, type Installed, type Skill, type State, type Target, type TargetStatus } from "./mygo";
+import { Hub, type Dirs, type Installed, type Skill, type State, type Target, type TargetStatus } from "./mygo";
 
 // ---- Helpers ----
 
@@ -53,20 +53,22 @@ function toggled<T>(set: Set<T>, items: T[], on: boolean): Set<T> {
   return next;
 }
 
-/** Which skills directories of a target an install goes into. */
-type Dirs = { agents: boolean; claude: boolean };
-
 /** Refreshes each skill in the directories it is already installed in. */
-const SAME_DIRS: Dirs = { agents: false, claude: false };
+const SAME_DIRS: Dirs = { agents: false, claude: false, skills: false };
+
+function anyDir(d: Dirs): boolean {
+  return d.agents || d.claude || d.skills;
+}
 
 /** The directories to install into, starting from the last ones chosen. */
 function useDirs(): [Dirs, (next: Dirs) => void] {
   const [dirs, setDirs] = useState<Dirs>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("installDirs") ?? "null");
-      if (saved && (saved.agents || saved.claude)) return { agents: !!saved.agents, claude: !!saved.claude };
+      const dirs = saved && { agents: !!saved.agents, claude: !!saved.claude, skills: !!saved.skills };
+      if (dirs && anyDir(dirs)) return dirs;
     } catch {}
-    return { agents: true, claude: true };
+    return { agents: true, claude: true, skills: false };
   });
   return [
     dirs,
@@ -81,7 +83,7 @@ function useDirs(): [Dirs, (next: Dirs) => void] {
 
 /** Whether an installed skill is a copy, rather than links to the hub's. */
 function isCopy(it: Installed): boolean {
-  return it.agents === "copy" || it.claude === "copy";
+  return it.agents === "copy" || it.claude === "copy" || it.skills === "copy";
 }
 
 /** Targets by machine: this one first, each with its global skills first. */
@@ -403,6 +405,14 @@ function DirsPicker(props: { dirs: Dirs; onChange: (next: Dirs) => void }) {
           <Check checked={dirs.claude} onChange={(on) => props.onChange({ ...dirs, claude: on })} />
           .claude/skills
         </label>
+        <label
+          className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]"
+          title="目录下的 skills/，Hermes 从这里读技能。全局不装这一项。"
+        >
+          <Check checked={dirs.skills} onChange={(on) => props.onChange({ ...dirs, skills: on })} />
+          skills
+          <span className="text-muted font-sans">Hermes</span>
+        </label>
       </div>
     </div>
   );
@@ -574,7 +584,7 @@ export function App() {
         const errors: string[] = [];
         for (const id of targetIds) {
           try {
-            await Hub.install(id, names, dirs.agents, dirs.claude);
+            await Hub.install(id, names, dirs);
           } catch (err) {
             const t = state?.config.targets.find((t) => t.id === id);
             errors.push(`${t ? targetLabel(t) : id}: ${errorText(err)}`);
@@ -617,7 +627,7 @@ export function App() {
       const errors: string[] = [];
       for (const o of outdated) {
         try {
-          await Hub.install(o.t.id, o.names, false, false);
+          await Hub.install(o.t.id, o.names, SAME_DIRS);
         } catch (err) {
           errors.push(`${targetLabel(o.t)}: ${errorText(err)}`);
         }
@@ -1279,6 +1289,7 @@ function placement(it: Installed): string {
   const parts: string[] = [];
   if (it.agents) parts.push(`.agents ${word[it.agents] ?? it.agents}`);
   if (it.claude) parts.push(`.claude ${word[it.claude] ?? it.claude}`);
+  if (it.skills) parts.push(`skills ${word[it.skills] ?? it.skills}`);
   return parts.join(" · ");
 }
 
@@ -1480,7 +1491,7 @@ function InstallToDialog(props: {
           </button>
           <button
             className="btn btn-primary px-4"
-            disabled={picked.size === 0 || (!dirs.agents && !dirs.claude)}
+            disabled={picked.size === 0 || !anyDir(dirs)}
             onClick={() => props.onInstall([...picked], dirs)}
           >
             安装
@@ -1554,7 +1565,7 @@ function AddSkillsDialog(props: {
           </button>
           <button
             className="btn btn-primary px-4"
-            disabled={picked.size === 0 || (!dirs.agents && !dirs.claude)}
+            disabled={picked.size === 0 || !anyDir(dirs)}
             onClick={() => props.onInstall([...picked], dirs)}
           >
             安装 {picked.size || ""}
@@ -1785,7 +1796,7 @@ function AddDialog(props: {
               )}
             </div>
           </Field>
-          <Field label="名称（可选）" hint="留空则用文件夹名。">
+          <Field label="名称（可选）" hint="留空则用文件夹名。Hermes 的每个 profile 各添加一次：默认是 ~/.hermes，其他是 ~/.hermes/profiles/<名字>，安装时勾选 skills。">
             <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
         </>

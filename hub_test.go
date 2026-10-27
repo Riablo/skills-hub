@@ -70,7 +70,7 @@ func TestInstallCopyAndLink(t *testing.T) {
 
 	// Copy mode: .agents holds the copy, .claude a relative link to it.
 	target := &Target{ID: "p", Path: proj, Mode: "copy"}
-	if err := installSkills(ctx, target, skills, true, true); err != nil {
+	if err := installSkills(ctx, target, skills, Dirs{Agents: true, Claude: true}); err != nil {
 		t.Fatal(err)
 	}
 	items, err := scanTarget(ctx, target, skills)
@@ -109,7 +109,7 @@ func TestInstallCopyAndLink(t *testing.T) {
 	if got := find(items, "alpha").Trigger; got != "auto" {
 		t.Errorf("alpha trigger: %q", got)
 	}
-	if err := installSkills(ctx, target, skills, true, true); err != nil {
+	if err := installSkills(ctx, target, skills, Dirs{Agents: true, Claude: true}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -133,7 +133,7 @@ func TestInstallCopyAndLink(t *testing.T) {
 
 	// Link mode replaces the copies with symlinks to the hub's skills.
 	target.Mode = "link"
-	if err := installSkills(ctx, target, skills[:1], true, true); err != nil {
+	if err := installSkills(ctx, target, skills[:1], Dirs{Agents: true, Claude: true}); err != nil {
 		t.Fatal(err)
 	}
 	items, _ = scanTarget(ctx, target, skills)
@@ -166,7 +166,7 @@ func TestSourceInsideTarget(t *testing.T) {
 		t.Fatalf("got %d skills", len(skills))
 	}
 	target := &Target{ID: "p", Path: proj, Mode: "link"}
-	if err := installSkills(ctx, target, skills, true, true); err != nil {
+	if err := installSkills(ctx, target, skills, Dirs{Agents: true, Claude: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(proj, agentsSub, "own", "SKILL.md")); err != nil {
@@ -199,7 +199,7 @@ func TestRemote(t *testing.T) {
 	defer runScript(ctx, host, "rm -rf "+shq(dir), nil)
 
 	target := &Target{ID: "r", Host: host, Path: dir, Mode: "copy"}
-	if err := installSkills(ctx, target, skills, true, true); err != nil {
+	if err := installSkills(ctx, target, skills, Dirs{Agents: true, Claude: true, Skills: true}); err != nil {
 		t.Fatal(err)
 	}
 	items, err := scanTarget(ctx, target, skills)
@@ -207,7 +207,7 @@ func TestRemote(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"alpha", "beta", "gamma"} {
-		if it := find(items, name); it == nil || it.State != "synced" || it.Claude != "alias" {
+		if it := find(items, name); it == nil || it.State != "synced" || it.Claude != "alias" || it.Skills != "copy" {
 			t.Errorf("%s: %+v", name, it)
 		}
 	}
@@ -300,10 +300,10 @@ func TestInstallDirs(t *testing.T) {
 	cfg.Targets = []Target{{ID: "p", Path: proj, Mode: "copy"}}
 	h := &Hub{cfg: cfg}
 
-	if err := h.Install(ctx, "p", []string{"alpha"}, false, true); err != nil {
+	if err := h.Install(ctx, "p", []string{"alpha"}, Dirs{Claude: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.Install(ctx, "p", []string{"beta"}, true, true); err != nil {
+	if err := h.Install(ctx, "p", []string{"beta"}, Dirs{Agents: true, Claude: true}); err != nil {
 		t.Fatal(err)
 	}
 	check := func() {
@@ -319,11 +319,102 @@ func TestInstallDirs(t *testing.T) {
 	check()
 
 	write(t, filepath.Join(cfg.StorePath, agentsSub, "alpha", "SKILL.md"), "---\nname: alpha\n---\nv2")
-	if err := h.Install(ctx, "p", []string{"alpha", "beta"}, false, false); err != nil {
+	if err := h.Install(ctx, "p", []string{"alpha", "beta"}, Dirs{}); err != nil {
 		t.Fatal(err)
 	}
 	check()
-	if err := h.Install(ctx, "p", []string{"gamma"}, false, false); err == nil {
+	if err := h.Install(ctx, "p", []string{"gamma"}, Dirs{}); err == nil {
 		t.Error("refreshed a skill that is not installed")
 	}
+}
+
+// A target's own skills folder, where Hermes Agent reads a profile's skills,
+// takes its own copy or link, beside Hermes's category folders.
+func TestSkillsDir(t *testing.T) {
+	ctx := context.Background()
+	cfg, skills := fixture(t)
+	hermes := t.TempDir()
+	write(t, filepath.Join(hermes, skillsSub, "productivity", "DESCRIPTION.md"), "category")
+	write(t, filepath.Join(hermes, skillsSub, "productivity", "pdf", "SKILL.md"), "---\nname: pdf\n---\n")
+	cfg.Targets = []Target{{ID: "h", Path: hermes, Mode: "copy"}, {ID: "l", Path: t.TempDir(), Mode: "link"}}
+	h := &Hub{cfg: cfg}
+
+	for _, id := range []string{"h", "l"} {
+		if err := h.Install(ctx, id, []string{"alpha"}, Dirs{Skills: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Install(ctx, id, []string{"beta"}, Dirs{Agents: true, Skills: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items := h.ScanTarget(ctx, "h").Items
+	if len(items) != 2 {
+		t.Errorf("category folder listed as a skill: %+v", items)
+	}
+	if it := find(items, "alpha"); it == nil || it.State != "synced" || it.Agents != "" || it.Skills != "copy" {
+		t.Errorf("alpha: %+v", it)
+	}
+	if it := find(items, "beta"); it == nil || it.State != "synced" || it.Agents != "copy" || it.Skills != "copy" {
+		t.Errorf("beta: %+v", it)
+	}
+	if it := find(h.ScanTarget(ctx, "l").Items, "beta"); it == nil || it.State != "linked" || it.Skills != "link" {
+		t.Errorf("linked beta: %+v", it)
+	}
+
+	write(t, filepath.Join(cfg.StorePath, agentsSub, "beta", "SKILL.md"), "---\nname: beta\n---\nv2")
+	if err := h.Install(ctx, "h", []string{"beta"}, Dirs{}); err != nil {
+		t.Fatal(err)
+	}
+	if it := find(h.ScanTarget(ctx, "h").Items, "beta"); it == nil || it.State != "synced" || it.Skills != "copy" {
+		t.Errorf("refreshed beta: %+v", it)
+	}
+	if err := h.Uninstall(ctx, "h", []string{"alpha", "beta"}); err != nil {
+		t.Fatal(err)
+	}
+	if items := h.ScanTarget(ctx, "h").Items; len(items) != 0 {
+		t.Errorf("left after uninstall: %+v", items)
+	}
+	if _, err := os.Stat(filepath.Join(hermes, skillsSub, "productivity", "pdf", "SKILL.md")); err != nil {
+		t.Errorf("category folder removed: %v", err)
+	}
+
+	// The global target has no skills folder.
+	if err := installSkills(ctx, &Target{ID: "g", Global: true, Mode: "copy"}, skills, Dirs{Skills: true}); err == nil {
+		t.Error("installed into the home directory's skills folder")
+	}
+}
+
+// A project's skills folder linked as a source holds the project's own
+// skills, not installs: it is neither listed nor removed.
+func TestSkillsDirSource(t *testing.T) {
+	ctx := context.Background()
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, skillsSub, "own", "SKILL.md"), "---\nname: own\n---\n")
+	cfg := &Config{StorePath: filepath.Join(proj, "nostore"), Sources: []LocalSource{{ID: "s", Path: filepath.Join(proj, skillsSub)}}, Groups: map[string]string{}}
+	skills := scanSkills(cfg)
+	target := &Target{ID: "p", Path: proj, Mode: "copy"}
+	if items, _ := scanTarget(ctx, target, skills); len(items) != 0 {
+		t.Errorf("source listed as installed: %+v", items)
+	}
+	if err := installSkills(ctx, target, skills, Dirs{Agents: true, Skills: true}); err != nil {
+		t.Fatal(err)
+	}
+	if it := find(mustScan(t, target, skills), "own"); it == nil || it.Agents != "copy" || it.Skills != "" {
+		t.Errorf("own: %+v", it)
+	}
+	if err := uninstallSkills(ctx, target, []string{"own"}, skills); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(proj, skillsSub, "own", "SKILL.md")); err != nil {
+		t.Fatalf("source destroyed by uninstall: %v", err)
+	}
+}
+
+func mustScan(t *testing.T, target *Target, skills []Skill) []Installed {
+	t.Helper()
+	items, err := scanTarget(context.Background(), target, skills)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return items
 }

@@ -17,7 +17,7 @@
 ## 功能
 
 - **一个仓库装下所有技能**：粘贴 skills.sh 上的 `npx skills add` 命令即可安装，也能关联自己写技能的本地文件夹。
-- **分发到任何地方**：全局用软链接，改了立即生效；项目用复制，可以提交到 Git。同时兼容 `.agents/skills` 和 `.claude/skills`。
+- **分发到任何地方**：全局用软链接，改了立即生效；项目用复制，可以提交到 Git。同时兼容 `.agents/skills`、`.claude/skills` 和 Hermes 的 `skills`。
 - **远程主机**：通过 SSH 管理其他机器上的全局目录和项目。
 - **分组**：按来源仓库自动分组，也可以自己命名，整组安装、更新、删除。
 - **手动 / 自动触发**：识别 Claude Code 和 Codex 各自的设置，可以固定成你想要的，技能更新后依然保持。
@@ -60,7 +60,7 @@ go test ./...    # 后端测试；SKILLS_HUB_TEST_HOST=home 时同时测远程�
 - **本地文件夹**：关联放着自己写的技能的文件夹，技能直接从原位置读取，不复制进仓库。
 - **分组**：默认按来源仓库（或本地文件夹名）分组，可以给任意技能改分组。映射存在配置里，不影响磁盘上的目录。
 - **手动 / 自动触发**：读取 Claude Code 的 `disable-model-invocation`（`SKILL.md` frontmatter）和 Codex 的 `policy.allow_implicit_invocation`（`agents/openai.yaml`）。可以把技能固定为手动或自动：选择记在配置的 `triggers` 里，并直接写进技能的这两个文件；技能从源头更新后，app 会把你的选择重新写回去。
-- **目标**：全局（`~`）或项目目录，本机或 SSH 主机。每次安装时可选装到 `.agents/skills`、`.claude/skills`，或两者。
+- **目标**：全局（`~`）或项目目录，本机或 SSH 主机。每次安装时可选装到 `.agents/skills`、`.claude/skills`、项目自己的 `skills`（Hermes 从这里读，各 profile 分别添加 `~/.hermes` 或 `~/.hermes/profiles/<名字>` 为项目），可多选。
   - 软链接：两个目录都直接链接到仓库里的技能。本机全局的默认方式。
   - 复制：`.agents/skills` 里放副本，`.claude/skills` 用相对链接指过去，可以提交到 Git。项目的默认方式；远程主机只能复制。
 - **状态**：不在目标里写任何标记文件，靠名字和内容哈希比对——已链接 / 已同步 / 可更新 / 同名冲突 / 外部（不是从这里装的）。
