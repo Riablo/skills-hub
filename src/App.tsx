@@ -1,6 +1,6 @@
 import { Channel } from "mygo-runtime";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Hub, type Dirs, type Installed, type Skill, type State, type Target, type TargetStatus } from "./mygo";
+import { Hub, type Installed, type Skill, type State, type Target, type TargetStatus } from "./mygo";
 
 // ---- Helpers ----
 
@@ -16,11 +16,8 @@ const STATE_LABEL: Record<string, string> = {
 
 const TRIGGER_LABEL: Record<string, string> = { auto: "自动", manual: "手动", mixed: "部分手动" };
 
-const GLOBAL_PATH = "~/.agents/skills · ~/.claude/skills";
-
 function targetLabel(t: Target): string {
-  const name = t.global ? "全局" : t.name;
-  return t.host ? `${t.host}:${name}` : name;
+  return t.host ? `${t.host}:${t.name}` : t.name;
 }
 
 function errorText(err: unknown): string {
@@ -53,40 +50,35 @@ function toggled<T>(set: Set<T>, items: T[], on: boolean): Set<T> {
   return next;
 }
 
-/** Refreshes each skill in the directories it is already installed in. */
-const SAME_DIRS: Dirs = { agents: false, claude: false, skills: false };
-
-function anyDir(d: Dirs): boolean {
-  return d.agents || d.claude || d.skills;
-}
-
-/** The directories to install into, starting from the last ones chosen. */
-function useDirs(): [Dirs, (next: Dirs) => void] {
-  const [dirs, setDirs] = useState<Dirs>(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem("installDirs") ?? "null");
-      const dirs = saved && { agents: !!saved.agents, claude: !!saved.claude, skills: !!saved.skills };
-      if (dirs && anyDir(dirs)) return dirs;
-    } catch {}
-    return { agents: true, claude: true, skills: false };
-  });
-  return [
-    dirs,
-    (next) => {
-      setDirs(next);
-      try {
-        localStorage.setItem("installDirs", JSON.stringify(next));
-      } catch {}
-    },
-  ];
-}
+/** Refreshes each skill in the folders it is already installed in. */
+const SAME_FOLDERS: string[] = [];
 
 /** Whether an installed skill is a copy, rather than links to the hub's. */
 function isCopy(it: Installed): boolean {
-  return it.agents === "copy" || it.claude === "copy" || it.skills === "copy";
+  return Object.values(it.places).some((p) => p.kind !== "link");
 }
 
-/** Targets by machine: this one first, each with its global skills first. */
+/** How a folder of a target is shown. "." is the target's own skills/. */
+function folderLabel(f: string): string {
+  return f === "." ? "skills/" : f;
+}
+
+/** The skills directory of a folder, under the target's path. */
+function folderPath(base: string, f: string): string {
+  return `${base.replace(/\/+$/, "")}/${f === "." ? "" : f + "/"}skills`;
+}
+
+/** The skills of a target as found in one folder, or in all of them. */
+function itemsIn(status: TargetStatus | undefined, folder?: string): Installed[] {
+  const items = status?.items ?? [];
+  if (folder === undefined) return items;
+  return items.filter((i) => i.places[folder]).map((i) => ({ ...i, state: i.places[folder]!.state, places: { [folder]: i.places[folder]! } }));
+}
+
+/** A target and one of its folders packed into a view id. */
+const SEP = "\u0000";
+
+/** Targets by machine, this one first, each with its home directory first. */
 function byHost(targets: Target[]): [string, Target[]][] {
   const hosts = [...new Set(["", ...targets.map((t) => t.host)])];
   return hosts.map((host) => [host, targets.filter((t) => t.host === host).sort((a, b) => Number(b.global) - Number(a.global))]);
@@ -124,12 +116,7 @@ const ICONS = {
       <rect x="9" y="9" width="5" height="5" rx="1.2" />
     </>
   ),
-  globe: (
-    <>
-      <circle cx="8" cy="8" r="5.8" />
-      <path d="M2.2 8h11.6M8 2.2c1.8 1.6 2.6 3.5 2.6 5.8S9.8 12.2 8 13.8C6.2 12.2 5.4 10.3 5.4 8S6.2 3.8 8 2.2z" />
-    </>
-  ),
+  home: <path d="M2.8 7.4L8 3l5.2 4.4M4.2 6.300V13h2.900V9.800h1.800V13h2.900V6.300" />,
   folder: <path d="M2 4.6c0-.7.5-1.2 1.2-1.2h3l1.4 1.5h5.2c.7 0 1.2.5 1.2 1.2v5.5c0 .7-.5 1.2-1.2 1.2H3.2c-.7 0-1.2-.5-1.2-1.2V4.6z" />,
   plus: <path d="M8 3v10M3 8h10" />,
   sliders: (
@@ -391,29 +378,20 @@ function ModeTag({ target }: { target: Target }) {
   );
 }
 
-function DirsPicker(props: { dirs: Dirs; onChange: (next: Dirs) => void }) {
-  const { dirs } = props;
+/** Checkboxes for some of a target's folders. */
+function FolderChecks(props: { folders: string[]; picked: string[]; onChange: (next: string[]) => void }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      <div className="label">安装到</div>
-      <div className="flex flex-wrap gap-2">
-        <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
-          <Check checked={dirs.agents} onChange={(on) => props.onChange({ ...dirs, agents: on })} />
-          .agents/skills
+    <div className="flex flex-wrap gap-1.5">
+      {props.folders.map((f) => (
+        <label key={f} className="border-line-strong flex h-7 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
+          <Check
+            checked={props.picked.includes(f)}
+            onChange={(on) => props.onChange(on ? props.folders.filter((x) => x === f || props.picked.includes(x)) : props.picked.filter((x) => x !== f))}
+          />
+          {folderLabel(f)}
         </label>
-        <label className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]">
-          <Check checked={dirs.claude} onChange={(on) => props.onChange({ ...dirs, claude: on })} />
-          .claude/skills
-        </label>
-        <label
-          className="border-line-strong flex h-8 items-center gap-[7px] rounded-lg border px-2.5 font-mono text-[12px]"
-          title="目录下的 skills/，Hermes 从这里读技能。全局不装这一项。"
-        >
-          <Check checked={dirs.skills} onChange={(on) => props.onChange({ ...dirs, skills: on })} />
-          skills
-          <span className="text-muted font-sans">Hermes</span>
-        </label>
-      </div>
+      ))}
+      {props.folders.length === 0 && <span className="text-muted text-[12px]">没有文件夹，先在项目页添加</span>}
     </div>
   );
 }
@@ -487,7 +465,7 @@ function SkillPicker(props: {
 
 type Modal =
   | { kind: "installTo"; names: string[] }
-  | { kind: "addSkills"; target: Target }
+  | { kind: "addSkills"; target: Target; folder?: string }
   | { kind: "storeInstall" }
   | { kind: "storeRemove"; names: string[] }
   | { kind: "add" }
@@ -502,7 +480,14 @@ export function App() {
   const [state, setState] = useState<State | null>(null);
   const [statuses, setStatuses] = useState<Statuses>({});
   const [scanning, setScanning] = useState<Set<string>>(new Set());
-  const [view, setView] = useState<string>("skills"); // "skills" or a target id
+  // "skills", a target id, or a target id and one of its folders joined by SEP
+  const [view, setView] = useState<string>("skills");
+  // Targets the user expanded in the sidebar stay open. Any other target is
+  // open only while it or one of its folders is shown, unless the user
+  // folded it meanwhile. All are collapsed at start.
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [folded, setFolded] = useState("");
+  useEffect(() => setFolded(""), [view]);
   const [modal, setModal] = useState<Modal | null>(null);
   const [task, setTask] = useState<Task | null>(null);
   const [busy, setBusy] = useState("");
@@ -579,12 +564,13 @@ export function App() {
   );
 
   const installTo = useCallback(
-    (targetIds: string[], names: string[], dirs: Dirs) =>
+    (picks: Record<string, string[]>, names: string[]) =>
       run(`正在安装 ${names.length} 个技能…`, async () => {
         const errors: string[] = [];
+        const targetIds = Object.keys(picks);
         for (const id of targetIds) {
           try {
-            await Hub.install(id, names, dirs);
+            await Hub.install(id, names, picks[id]!);
           } catch (err) {
             const t = state?.config.targets.find((t) => t.id === id);
             errors.push(`${t ? targetLabel(t) : id}: ${errorText(err)}`);
@@ -597,10 +583,10 @@ export function App() {
   );
 
   const uninstall = useCallback(
-    (targetId: string, names: string[]) =>
+    (targetId: string, names: string[], folders: string[]) =>
       run("正在删除…", async () => {
         try {
-          await Hub.uninstall(targetId, names);
+          await Hub.uninstall(targetId, names, folders);
         } finally {
           await scan([targetId]);
         }
@@ -612,11 +598,13 @@ export function App() {
 
   const { config, skills, home } = state;
   const targets = config.targets;
-  const current = targets.find((t) => t.id === view);
+  const [viewId, viewFolder] = view.split(SEP) as [string, string | undefined];
+  const current = targets.find((t) => t.id === viewId);
+  const folder = current && viewFolder !== undefined && current.folders.includes(viewFolder) ? viewFolder : undefined;
   const groupNames = [...new Set(skills.map((s) => s.group))];
   /** A path of this machine, with the home directory as ~. */
   const short = (path: string) => (path === home || path.startsWith(home + "/") ? "~" + path.slice(home.length) : path);
-  const pathOf = (t: Target) => (t.global ? GLOBAL_PATH : t.host ? t.path : short(t.path));
+  const pathOf = (t: Target) => (t.host ? t.path : short(t.path));
 
   // Targets that have copies behind the hub's version.
   const outdated = targets
@@ -627,7 +615,7 @@ export function App() {
       const errors: string[] = [];
       for (const o of outdated) {
         try {
-          await Hub.install(o.t.id, o.names, SAME_DIRS);
+          await Hub.install(o.t.id, o.names, SAME_FOLDERS);
         } catch (err) {
           errors.push(`${targetLabel(o.t)}: ${errorText(err)}`);
         }
@@ -672,17 +660,39 @@ export function App() {
                 </div>
                 {list.map((t) => {
                   const st = statuses[t.id];
+                  const ok = st && !st.error;
+                  const open = (expanded.has(t.id) || view.split(SEP)[0] === t.id) && folded !== t.id;
                   return (
-                    <SideItem
-                      key={t.id}
-                      active={view === t.id}
-                      onClick={() => setView(t.id)}
-                      icon={t.global ? "globe" : "folder"}
-                      label={t.global ? "全局" : t.name}
-                      count={st && !st.error ? st.items.length : undefined}
-                      dot={!st?.error && st?.items.some((i) => i.state === "outdated")}
-                      loading={scanning.has(t.id)}
-                    />
+                    <div key={t.id} className="flex flex-col gap-px">
+                      <SideItem
+                        active={view === t.id}
+                        onClick={() => setView(t.id)}
+                        icon={t.global ? "home" : "folder"}
+                        label={t.name}
+                        count={ok ? st.items.length : undefined}
+                        dot={ok && st.items.some((i) => i.state === "outdated")}
+                        loading={scanning.has(t.id)}
+                        open={open}
+                        onToggle={() => {
+                          setExpanded(toggled(expanded, [t.id], !open));
+                          setFolded(open ? t.id : "");
+                        }}
+                      />
+                      {open && t.folders.map((f) => {
+                        const inF = ok ? itemsIn(st, f) : [];
+                        return (
+                          <SideItem
+                            key={f}
+                            sub
+                            active={view === t.id + SEP + f}
+                            onClick={() => setView(t.id + SEP + f)}
+                            label={folderLabel(f)}
+                            count={ok ? inF.length : undefined}
+                            dot={inF.some((i) => i.state === "outdated")}
+                          />
+                        );
+                      })}
+                    </div>
                   );
                 })}
               </div>
@@ -707,17 +717,46 @@ export function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         {current ? (
           <TargetView
-            key={current.id}
+            key={view}
             target={current}
+            folder={folder}
             path={pathOf(current)}
             status={statuses[current.id]}
             scanning={scanning.has(current.id)}
             onRescan={() => scan([current.id])}
-            onInstall={(names) => installTo([current.id], names, SAME_DIRS)}
+            onInstall={(names) => installTo({ [current.id]: folder !== undefined ? [folder] : SAME_FOLDERS }, names)}
             onUninstall={(names) =>
-              confirm(`从「${targetLabel(current)}」删除 ${names.length} 个技能？`, names.join("、"), "删除", () => void uninstall(current.id, names))
+              confirm(
+                `从「${targetLabel(current)}${folder !== undefined ? " / " + folderLabel(folder) : ""}」删除 ${names.length} 个技能？`,
+                names.join("、"),
+                "删除",
+                () => void uninstall(current.id, names, folder !== undefined ? [folder] : []),
+              )
             }
-            onAdd={() => setModal({ kind: "addSkills", target: current })}
+            onAdd={() => setModal({ kind: "addSkills", target: current, folder })}
+            onSelectFolder={(f) => setView(f === undefined ? current.id : current.id + SEP + f)}
+            onAddFolder={(f) =>
+              run("正在保存…", async () => {
+                await Hub.addFolder(current.id, f);
+                await refresh();
+                await scan([current.id]);
+              })
+            }
+            onRemoveFolder={(f) =>
+              confirm(
+                `从「${targetLabel(current)}」移除文件夹 ${folderLabel(f)}？`,
+                "只是从列表里移除，里面已经安装的技能文件不会被删除。",
+                "移除",
+                () => {
+                  setView(current.id);
+                  void run("正在移除…", async () => {
+                    await Hub.removeFolder(current.id, f);
+                    await refresh();
+                    await scan([current.id]);
+                  });
+                },
+              )
+            }
             onChange={(t) =>
               run("正在保存…", async () => {
                 await Hub.updateTarget(t);
@@ -734,7 +773,9 @@ export function App() {
                 });
               })
             }
-            onOpen={() => void Hub.openPath(current.global ? home : current.path).catch(fail)}
+            onOpen={() =>
+              void Hub.openPath(folder === undefined || folder === "." ? current.path : `${current.path.replace(/\/+$/, "")}/${folder}`).catch(fail)
+            }
           />
         ) : (
           <SkillsView
@@ -788,21 +829,22 @@ export function App() {
           statuses={statuses}
           pathOf={pathOf}
           onClose={() => setModal(null)}
-          onInstall={(ids, dirs) => {
+          onInstall={(picks) => {
             setModal(null);
-            void installTo(ids, modal.names, dirs);
+            void installTo(picks, modal.names);
           }}
         />
       )}
       {modal?.kind === "addSkills" && (
         <AddSkillsDialog
           target={modal.target}
+          folder={modal.folder}
           skills={skills}
           status={statuses[modal.target.id]}
           onClose={() => setModal(null)}
-          onInstall={(names, dirs) => {
+          onInstall={(names, folders) => {
             setModal(null);
-            void installTo([modal.target.id], names, dirs);
+            void installTo({ [modal.target.id]: folders }, names);
           }}
         />
       )}
@@ -836,7 +878,7 @@ export function App() {
           onError={fail}
           onAddProject={async (host, path, name) => {
             const t = await Hub.addProject(host, path, name);
-            // A new host also gets its global skills listed.
+            // A new host also gets its home directory listed.
             if (host && !targets.some((o) => o.host === host && o.global)) await Hub.addHost(host).catch(() => {});
             setModal(null);
             setView(t.id);
@@ -939,16 +981,30 @@ export function App() {
   );
 }
 
-function SideItem(props: { active: boolean; onClick: () => void; icon: IconName; label: string; count?: number; dot?: boolean; loading?: boolean }) {
+function SideItem(props: {
+  active: boolean;
+  onClick: () => void;
+  icon?: IconName;
+  label: string;
+  count?: number;
+  dot?: boolean;
+  loading?: boolean;
+  /** A folder of the target above. */
+  sub?: boolean;
+  /** Whether the folders below are shown; set when they can be folded. */
+  open?: boolean;
+  onToggle?: () => void;
+}) {
   return (
+    <div className="relative">
     <button
       aria-current={props.active ? "page" : undefined}
       onClick={props.onClick}
-      className={`flex h-[30px] w-full shrink-0 items-center gap-[9px] rounded-lg px-2 text-left ${
+      className={`flex w-full shrink-0 items-center gap-[9px] rounded-lg px-2 text-left ${props.onToggle ? "pr-7" : ""} ${props.sub ? "h-[26px] pl-[31px] font-mono text-[12px]" : "h-[30px]"} ${
         props.active ? "bg-card font-semibold shadow-[0_1px_2px_rgb(28_28_40/0.08),0_0_0_1px_rgb(28_28_40/0.05)]" : "hover:bg-fill"
       }`}
     >
-      <Icon name={props.icon} className={props.active ? "text-accent" : "text-muted"} />
+      {props.icon && <Icon name={props.icon} className={props.active ? "text-accent" : "text-muted"} />}
       <span className="min-w-0 flex-1 truncate">{props.label}</span>
       {props.dot && <span title="有可更新的技能" className="bg-warn-dot size-[7px] rounded-full" />}
       {props.loading ? (
@@ -957,6 +1013,18 @@ function SideItem(props: { active: boolean; onClick: () => void; icon: IconName;
         props.count !== undefined && <span className="text-muted text-[12px] font-normal">{props.count}</span>
       )}
     </button>
+    {props.onToggle && (
+      <button
+        aria-label={props.open ? "收起" : "展开"}
+        aria-expanded={props.open}
+        title={props.open ? "收起" : "展开"}
+        className="text-muted hover:bg-fill absolute top-1/2 right-1 flex size-5 -translate-y-1/2 items-center justify-center rounded-md"
+        onClick={props.onToggle}
+      >
+        <Icon name={props.open ? "down" : "right"} size={12} />
+      </button>
+    )}
+    </div>
   );
 }
 
@@ -1284,19 +1352,87 @@ function SkillsView(props: {
 
 // ---- Target page ----
 
-function placement(it: Installed): string {
-  const word: Record<string, string> = { link: "链接", copy: "副本", alias: "→ .agents" };
-  const parts: string[] = [];
-  if (it.agents) parts.push(`.agents ${word[it.agents] ?? it.agents}`);
-  if (it.claude) parts.push(`.claude ${word[it.claude] ?? it.claude}`);
-  if (it.skills) parts.push(`skills ${word[it.skills] ?? it.skills}`);
-  return parts.join(" · ");
+const KIND_WORD: Record<string, string> = { link: "链接", copy: "副本", alias: "→ .agents" };
+
+/** Where a skill sits in a target: each folder and how. */
+function placement(it: Installed, folders: string[]): string {
+  return folders
+    .filter((f) => it.places[f])
+    .map((f) => `${folderLabel(f)} ${KIND_WORD[it.places[f]!.kind] ?? it.places[f]!.kind}`)
+    .join(" · ");
 }
 
 const TABLE_COLS = "grid grid-cols-[15px_minmax(0,2.2fr)_104px_104px_minmax(0,2fr)_112px] items-center gap-3 px-3.5";
 
+/** Lists a target's folders and adds or removes them. */
+function FolderBar(props: {
+  folders: string[];
+  counts: Record<string, number | undefined>;
+  onSelect: (f: string) => void;
+  onAdd: (f: string) => void;
+  onRemove: (f: string) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [name, setName] = useState("");
+  const submit = () => {
+    if (!name.trim()) return;
+    props.onAdd(name.trim());
+    setName("");
+    setAdding(false);
+  };
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      <div className="label">文件夹</div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {props.folders.map((f) => (
+          <span key={f} className="border-line-strong flex h-8 items-center rounded-lg border font-mono text-[12px]">
+            <button className="hover:bg-fill flex h-full items-center gap-1.5 rounded-l-lg pr-1.5 pl-2.5" onClick={() => props.onSelect(f)}>
+              {folderLabel(f)}
+              {props.counts[f] !== undefined && <span className="text-muted font-sans">{props.counts[f]}</span>}
+            </button>
+            <button
+              aria-label={`移除 ${folderLabel(f)}`}
+              title="从列表移除这个文件夹"
+              className="text-muted hover:bg-fill hover:text-danger flex h-full items-center rounded-r-lg px-1.5"
+              onClick={() => props.onRemove(f)}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        {adding ? (
+          <input
+            className="input h-8 w-40 font-mono text-[12px]"
+            placeholder=".pi"
+            value={name}
+            autoFocus
+            spellCheck={false}
+            onChange={(e) => setName(e.target.value)}
+            onBlur={() => (name.trim() ? submit() : setAdding(false))}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submit();
+              if (e.key === "Escape") setAdding(false);
+            }}
+          />
+        ) : (
+          <button
+            className="border-line-strong text-ink-2 hover:bg-fill flex h-8 items-center gap-1 rounded-lg border border-dashed px-2.5 text-[12px]"
+            title="技能装在 <文件夹>/skills 里，如 .pi、.hermes/profiles/work。填 . 表示这里自己的 skills/"
+            onClick={() => setAdding(true)}
+          >
+            <Icon name="plus" size={12} />
+            添加文件夹
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function TargetView(props: {
   target: Target;
+  /** The folder shown, or all of them. */
+  folder?: string;
   path: string;
   status: TargetStatus | undefined;
   scanning: boolean;
@@ -1307,10 +1443,14 @@ function TargetView(props: {
   onChange: (t: Target) => void;
   onRemove: () => void;
   onOpen: () => void;
+  onSelectFolder: (f: string | undefined) => void;
+  onAddFolder: (f: string) => void;
+  onRemoveFolder: (f: string) => void;
 }) {
-  const { target: t, status } = props;
+  const { target: t, status, folder } = props;
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const items = status?.items ?? [];
+  const items = itemsIn(status, folder);
+  const shownFolders = folder !== undefined ? [folder] : t.folders;
   const names = items.map((i) => i.name);
   const picked = names.filter((n) => selected.has(n));
   const outdated = items.filter((i) => i.state === "outdated").map((i) => i.name);
@@ -1322,13 +1462,16 @@ function TargetView(props: {
     [count("outdated"), "可更新", "text-warn"],
     [count("foreign", "conflict"), "外部", ""],
   ];
+  const counts: Record<string, number | undefined> = {};
+  for (const f of t.folders) counts[f] = status && !status.error ? itemsIn(status, f).length : undefined;
+  const machine = t.host ? `远程 · ${t.host}` : "本机";
 
   return (
     <>
       <PageHeader
-        eyebrow={`${t.host ? `远程 · ${t.host}` : "本机"} · ${t.global ? "全局" : "项目"}`}
-        title={t.global ? "全局" : t.name}
-        sub={<span className="selectable font-mono text-[12px]">{props.path}</span>}
+        eyebrow={folder !== undefined ? `${machine} · ${t.name}` : machine}
+        title={folder !== undefined ? folderLabel(folder) : t.name}
+        sub={<span className="selectable font-mono text-[12px]">{folder !== undefined ? folderPath(props.path, folder) : props.path}</span>}
       >
         {!t.host && (
           <button className="btn" onClick={props.onOpen}>
@@ -1343,10 +1486,14 @@ function TargetView(props: {
           label="更多操作"
           items={[
             ...(managed.length > 0 ? [{ label: "全部重装", onClick: () => props.onInstall(managed) }] : []),
-            ...(t.id !== "local-global" ? [{ label: "从列表移除", danger: true, onClick: props.onRemove }] : []),
+            ...(folder !== undefined
+              ? [{ label: "从列表移除这个文件夹", danger: true, onClick: () => props.onRemoveFolder(folder) }]
+              : t.global && !t.host
+                ? []
+                : [{ label: "从列表移除", danger: true, onClick: props.onRemove }]),
           ]}
         />
-        <button className="btn btn-primary px-3.5" onClick={props.onAdd}>
+        <button className="btn btn-primary px-3.5" onClick={props.onAdd} disabled={t.folders.length === 0}>
           <Icon name="plus" size={14} width={1.8} />
           添加技能
         </button>
@@ -1356,7 +1503,7 @@ function TargetView(props: {
         <section aria-label="安装设置" className="card flex shrink-0 flex-wrap items-center gap-x-7 gap-y-3.5 px-4 py-3.5">
           <div className="flex flex-col gap-1.5">
             <div className="label">安装方式</div>
-            <div role="group" aria-label="安装方式" className="seg" title={t.host ? "远程主机只能复制" : ""}>
+            <div role="group" aria-label="安装方式" className="seg" title={t.host ? "远程主机只能复制" : "整个项目的所有文件夹共用"}>
               <button aria-pressed={link} disabled={!!t.host} onClick={() => props.onChange({ ...t, mode: "link" })}>
                 <Icon name="link" size={13} />
                 软链接
@@ -1367,6 +1514,9 @@ function TargetView(props: {
               </button>
             </div>
           </div>
+          {folder === undefined && (
+            <FolderBar folders={t.folders} counts={counts} onSelect={props.onSelectFolder} onAdd={props.onAddFolder} onRemove={props.onRemoveFolder} />
+          )}
           <div className="flex-[1_1_40px]" />
           <dl className="m-0 flex gap-[22px]">
             {stats.map(([n, label, color]) => (
@@ -1386,7 +1536,10 @@ function TargetView(props: {
 
         {status?.error && <div className="selectable bg-danger-bg text-danger shrink-0 rounded-xl p-3.5 whitespace-pre-wrap">{status.error}</div>}
         {!status && <div className="text-muted p-10 text-center">扫描中…</div>}
-        {status && !status.error && items.length === 0 && (
+        {status && !status.error && t.folders.length === 0 && (
+          <div className="text-muted flex flex-1 flex-col items-center justify-center gap-3">还没有文件夹，先添加一个，如 .agents 或 .claude</div>
+        )}
+        {status && !status.error && t.folders.length > 0 && items.length === 0 && (
           <div className="text-muted flex flex-1 flex-col items-center justify-center gap-3">
             <div>这里还没有安装技能</div>
             <button className="btn btn-primary" onClick={props.onAdd}>
@@ -1407,7 +1560,7 @@ function TargetView(props: {
                 <div>{picked.length > 0 ? `已选 ${picked.length} 个` : "技能"}</div>
                 <div>触发</div>
                 <div>状态</div>
-                <div>位置</div>
+                <div>{folder !== undefined ? "方式" : "位置"}</div>
                 <div className="flex justify-end">
                   {picked.length > 0 && (
                     <button className="btn btn-sm btn-danger font-normal" onClick={() => props.onUninstall(picked)}>
@@ -1416,38 +1569,42 @@ function TargetView(props: {
                   )}
                 </div>
               </div>
-              {items.map((it) => (
-                <div key={it.name} className={`${TABLE_COLS} border-line-soft hover:bg-hover min-h-12 border-t`}>
-                  <Check label="选择技能" checked={selected.has(it.name)} onChange={(on) => setSelected(toggled(selected, [it.name], on))} />
-                  <div className="selectable truncate font-mono font-semibold">{it.name}</div>
-                  <div className="flex">
-                    <TriggerBadge trigger={it.trigger} title="这份已安装的技能在 Claude Code 和 Codex 里的触发方式" />
-                  </div>
-                  <div className={`flex items-center gap-1.5 whitespace-nowrap ${it.state === "outdated" ? "text-warn font-semibold" : ""}`}>
-                    <StateIcon state={it.state} />
-                    {STATE_LABEL[it.state] ?? it.state}
-                  </div>
-                  <div className="text-muted truncate font-mono text-[12px]" title={it.linkTo || placement(it)}>
-                    {placement(it)}
-                    {(it.state === "foreign" || it.state === "conflict") && it.linkTo ? ` · ${it.linkTo}` : ""}
-                  </div>
-                  <div className="flex items-center justify-end gap-1">
-                    {it.state === "outdated" && (
-                      <button className="btn btn-sm font-medium" onClick={() => props.onInstall([it.name])}>
-                        同步
+              {items.map((it) => {
+                const where =
+                  folder !== undefined ? (KIND_WORD[it.places[folder]!.kind] ?? it.places[folder]!.kind) : placement(it, shownFolders);
+                return (
+                  <div key={it.name} className={`${TABLE_COLS} border-line-soft hover:bg-hover min-h-12 border-t`}>
+                    <Check label="选择技能" checked={selected.has(it.name)} onChange={(on) => setSelected(toggled(selected, [it.name], on))} />
+                    <div className="selectable truncate font-mono font-semibold">{it.name}</div>
+                    <div className="flex">
+                      <TriggerBadge trigger={it.trigger} title="这份已安装的技能在 Claude Code 和 Codex 里的触发方式" />
+                    </div>
+                    <div className={`flex items-center gap-1.5 whitespace-nowrap ${it.state === "outdated" ? "text-warn font-semibold" : ""}`}>
+                      <StateIcon state={it.state} />
+                      {STATE_LABEL[it.state] ?? it.state}
+                    </div>
+                    <div className="text-muted truncate font-mono text-[12px]" title={it.linkTo || where}>
+                      {where}
+                      {(it.state === "foreign" || it.state === "conflict") && it.linkTo ? ` · ${it.linkTo}` : ""}
+                    </div>
+                    <div className="flex items-center justify-end gap-1">
+                      {it.state === "outdated" && (
+                        <button className="btn btn-sm font-medium" onClick={() => props.onInstall([it.name])}>
+                          同步
+                        </button>
+                      )}
+                      {it.state === "conflict" && (
+                        <button className="btn btn-sm" onClick={() => props.onInstall([it.name])} title="用仓库里的同名技能替换它">
+                          替换
+                        </button>
+                      )}
+                      <button aria-label="从这里删除" title="从这里删除" className="icon-btn text-muted" onClick={() => props.onUninstall([it.name])}>
+                        <Icon name="trash" size={15} />
                       </button>
-                    )}
-                    {it.state === "conflict" && (
-                      <button className="btn btn-sm" onClick={() => props.onInstall([it.name])} title="用仓库里的同名技能替换它">
-                        替换
-                      </button>
-                    )}
-                    <button aria-label="从这里删除" title="从这里删除" className="icon-btn text-muted" onClick={() => props.onUninstall([it.name])}>
-                      <Icon name="trash" size={15} />
-                    </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}
@@ -1464,10 +1621,24 @@ function InstallToDialog(props: {
   statuses: Statuses;
   pathOf: (t: Target) => string;
   onClose: () => void;
-  onInstall: (targetIds: string[], dirs: Dirs) => void;
+  onInstall: (picks: Record<string, string[]>) => void;
 }) {
-  const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [dirs, setDirs] = useDirs();
+  // The folders picked, by target.
+  const [picked, setPicked] = useState<Record<string, string[]>>({});
+  const [open, setOpen] = useState<Set<string>>(new Set());
+  const set = (t: Target, folders: string[]) => {
+    const next = { ...picked };
+    if (folders.length > 0) next[t.id] = folders;
+    else delete next[t.id];
+    setPicked(next);
+  };
+  const places = Object.values(picked).reduce((n, list) => n + list.length, 0);
+  /** How many of the skills are current in some folders of a target. */
+  const current = (t: Target, folders: string[]) =>
+    props.names.filter((n) => {
+      const it = props.statuses[t.id]?.items.find((i) => i.name === n);
+      return folders.every((f) => ["linked", "synced"].includes(it?.places[f]?.state ?? ""));
+    }).length;
   return (
     <Dialog
       title={`安装 ${props.names.length} 个技能到…`}
@@ -1484,16 +1655,12 @@ function InstallToDialog(props: {
       footer={
         <>
           <span className="text-muted mr-auto">
-            {picked.size > 0 ? `已选 ${picked.size} 个位置 · ` : ""}同名技能会被整体替换
+            {places > 0 ? `已选 ${places} 个文件夹 · ` : ""}同名技能会被整体替换
           </span>
           <button className="btn" onClick={props.onClose}>
             取消
           </button>
-          <button
-            className="btn btn-primary px-4"
-            disabled={picked.size === 0 || !anyDir(dirs)}
-            onClick={() => props.onInstall([...picked], dirs)}
-          >
+          <button className="btn btn-primary px-4" disabled={places === 0} onClick={() => props.onInstall(picked)}>
             安装
           </button>
         </>
@@ -1506,35 +1673,65 @@ function InstallToDialog(props: {
             <div className="border-line overflow-hidden rounded-[10px] border">
               {list.map((t) => {
                 const st = props.statuses[t.id];
-                const have = new Map((st?.items ?? []).map((i) => [i.name, i.state]));
-                const current = props.names.filter((n) => ["linked", "synced"].includes(have.get(n) ?? "")).length;
+                const mine = picked[t.id] ?? [];
+                const all = t.folders.length > 0 && mine.length === t.folders.length;
+                const isOpen = open.has(t.id);
+                const have = st && !st.error ? current(t, t.folders) : 0;
                 return (
-                  <label
-                    key={t.id}
-                    className={`border-line-soft flex min-h-12 items-center gap-2.5 border-t px-3 py-1.5 first:border-0 ${picked.has(t.id) ? "bg-accent-soft" : "hover:bg-hover"}`}
-                  >
-                    <Check checked={picked.has(t.id)} onChange={(on) => setPicked(toggled(picked, [t.id], on))} />
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="font-semibold">{t.global ? "全局" : t.name}</span>
-                      <span className="text-muted truncate font-mono text-[11px]">{props.pathOf(t)}</span>
-                    </span>
-                    {st?.error ? (
-                      <span className="chip bg-danger-bg text-danger">连接失败</span>
-                    ) : (
-                      current > 0 && (
-                        <span className="text-muted text-[12px] whitespace-nowrap">
-                          已装 {current}/{props.names.length}
+                  <div key={t.id} className={`border-line-soft border-t first:border-0 ${mine.length > 0 ? "bg-accent-soft" : ""}`}>
+                    <div className="flex min-h-12 items-center gap-2.5 px-3 py-1.5">
+                      <Check checked={all} partial={mine.length > 0} disabled={t.folders.length === 0} onChange={(on) => set(t, on ? t.folders : [])} />
+                      <button className="flex min-w-0 flex-1 items-center gap-1.5 text-left" onClick={() => setOpen(toggled(open, [t.id], !isOpen))}>
+                        <Icon name={isOpen ? "down" : "right"} size={13} className="text-muted shrink-0" />
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="font-semibold">
+                            {t.name}
+                            <span className="text-muted ml-1.5 font-mono text-[11px] font-normal">
+                              {mine.length > 0 && !all ? mine.map(folderLabel).join(" ") : t.folders.map(folderLabel).join(" ")}
+                            </span>
+                          </span>
+                          <span className="text-muted truncate font-mono text-[11px]">{props.pathOf(t)}</span>
                         </span>
-                      )
+                      </button>
+                      {st?.error ? (
+                        <span className="chip bg-danger-bg text-danger">连接失败</span>
+                      ) : (
+                        have > 0 && (
+                          <span className="text-muted text-[12px] whitespace-nowrap">
+                            已装 {have}/{props.names.length}
+                          </span>
+                        )
+                      )}
+                      <ModeTag target={t} />
+                    </div>
+                    {isOpen && (
+                      <div className="flex flex-col pb-1.5">
+                        {t.folders.map((f) => {
+                          const n = st && !st.error ? current(t, [f]) : 0;
+                          return (
+                            <label key={f} className="hover:bg-hover flex h-8 items-center gap-2.5 pr-3 pl-[52px]">
+                              <Check
+                                checked={mine.includes(f)}
+                                onChange={(on) => set(t, on ? t.folders.filter((x) => x === f || mine.includes(x)) : mine.filter((x) => x !== f))}
+                              />
+                              <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{folderLabel(f)}</span>
+                              {n > 0 && (
+                                <span className="text-muted text-[12px] whitespace-nowrap">
+                                  已装 {n}/{props.names.length}
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })}
+                        {t.folders.length === 0 && <div className="text-muted pl-[52px] text-[12px]">没有文件夹</div>}
+                      </div>
                     )}
-                    <ModeTag target={t} />
-                  </label>
+                  </div>
                 );
               })}
             </div>
           </div>
         ))}
-        <DirsPicker dirs={dirs} onChange={setDirs} />
       </div>
     </Dialog>
   );
@@ -1542,17 +1739,20 @@ function InstallToDialog(props: {
 
 function AddSkillsDialog(props: {
   target: Target;
+  /** Installs into this folder only; otherwise the folders are picked. */
+  folder?: string;
   skills: Skill[];
   status: TargetStatus | undefined;
   onClose: () => void;
-  onInstall: (names: string[], dirs: Dirs) => void;
+  onInstall: (names: string[], folders: string[]) => void;
 }) {
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [dirs, setDirs] = useDirs();
-  const installed = new Map((props.status?.items ?? []).map((i) => [i.name, i]));
+  const [folders, setFolders] = useState<string[]>(props.folder !== undefined ? [props.folder] : props.target.folders);
+  const installed = new Map(itemsIn(props.status, props.folder).map((i) => [i.name, i]));
+  const where = props.folder !== undefined ? ` / ${folderLabel(props.folder)}` : "";
   return (
     <Dialog
-      title={`添加技能到「${targetLabel(props.target)}」`}
+      title={`添加技能到「${targetLabel(props.target)}${where}」`}
       width="w-[680px]"
       onClose={props.onClose}
       footer={
@@ -1563,11 +1763,7 @@ function AddSkillsDialog(props: {
           <button className="btn" onClick={props.onClose}>
             取消
           </button>
-          <button
-            className="btn btn-primary px-4"
-            disabled={picked.size === 0 || !anyDir(dirs)}
-            onClick={() => props.onInstall([...picked], dirs)}
-          >
+          <button className="btn btn-primary px-4" disabled={picked.size === 0 || folders.length === 0} onClick={() => props.onInstall([...picked], folders)}>
             安装 {picked.size || ""}
           </button>
         </>
@@ -1575,7 +1771,12 @@ function AddSkillsDialog(props: {
     >
       <div className="flex flex-col gap-3.5">
         <SkillPicker skills={props.skills} selected={picked} onChange={setPicked} installed={installed} />
-        <DirsPicker dirs={dirs} onChange={setDirs} />
+        {props.folder === undefined && (
+          <div className="flex flex-col gap-1.5">
+            <div className="label">安装到</div>
+            <FolderChecks folders={props.target.folders} picked={folders} onChange={setFolders} />
+          </div>
+        )}
       </div>
     </Dialog>
   );
@@ -1710,7 +1911,7 @@ const ADD_KINDS: [AddKind, string][] = [
   ["host", "远程主机"],
 ];
 
-/** Adds a project of this machine or of a host, or a host's global skills. */
+/** Adds a project of this machine or of a host, or a host's home directory. */
 function AddDialog(props: {
   hosts: string[];
   onClose: () => void;
@@ -1764,7 +1965,7 @@ function AddDialog(props: {
           label="SSH 主机"
           hint={
             kind === "host"
-              ? "会添加这台主机的全局技能目录（~/.agents/skills 和 ~/.claude/skills）。需要能用 ssh 免密直连。"
+              ? "会添加这台主机的「全局」（主目录），带 .agents 和 .claude 两个文件夹，之后可以增删。需要能用 ssh 免密直连。"
               : "用 ssh 命令能直接连上的名字，需要免密登录。"
           }
         >
@@ -1773,7 +1974,7 @@ function AddDialog(props: {
       )}
       {kind !== "host" && (
         <>
-          <Field label="项目路径">
+          <Field label="项目路径" hint="会自动带上 .agents 和 .claude 两个文件夹，之后可以在项目页增删，比如加一个 .pi。">
             <div className="flex gap-1.5">
               <input
                 className="input font-mono"

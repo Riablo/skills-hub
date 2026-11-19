@@ -19,33 +19,14 @@ export interface Config {
   triggers: Record<string, TriggerOverride>;
 }
 
-/** Dirs picks the skills directories of a target an install goes into. */
-export interface Dirs {
-  agents: boolean;
-  claude: boolean;
-  skills: boolean;
-}
-
-/** Installed describes one skill directory found in a target. */
+/** Installed describes one skill found in a target, in one or more folders. */
 export interface Installed {
   name: string;
-  /**
-   * State is how the entry relates to the hub's skill of that name:
-   *   linked    a symlink to the hub's skill, always current
-   *   synced    a copy with the same contents
-   *   outdated  a copy that differs
-   *   conflict  the name is a hub skill's, but the entry links elsewhere
-   *   foreign   the hub has no skill of that name
-   */
+  /** State sums up the places: the worst of them. */
   state: string;
-  /**
-   * Agents, Claude and Skills tell what sits in each skills directory:
-   * "", "link", "copy", or "alias" for .claude's relative link to .agents.
-   */
-  agents: string;
-  claude: string;
-  skills: string;
-  /** LinkTo is where a symlink points. */
+  /** Places are the folders holding the skill. */
+  places: Record<string, Place>;
+  /** LinkTo is where a symlink of it points, for skills from elsewhere. */
   linkTo: string;
   /**
    * Trigger is "auto", "manual" or "mixed", read from the installed
@@ -58,6 +39,26 @@ export interface Installed {
 export interface LocalSource {
   id: string;
   path: string;
+}
+
+/** Place is a skill as found in one folder of a target. */
+export interface Place {
+  /**
+   * Kind is "link", "copy", or "alias" for .claude's relative link to
+   * the copy in .agents.
+   */
+  kind: string;
+  /**
+   * State is how the entry relates to the hub's skill of that name:
+   *   linked    a symlink to the hub's skill, always current
+   *   synced    a copy with the same contents
+   *   outdated  a copy that differs
+   *   conflict  the name is a hub skill's, but the entry links elsewhere
+   *   foreign   the hub has no skill of that name
+   */
+  state: string;
+  /** LinkTo is where a symlink points. */
+  linkTo: string;
 }
 
 /** Skill is one skill the hub can distribute. */
@@ -107,8 +108,10 @@ export interface State {
 }
 
 /**
- * Target is a place skills get installed to: the global skills of a machine
- * or a project directory, on this machine or on an SSH host.
+ * Target is a directory skills get installed to, on this machine or on an
+ * SSH host: a project, or the home directory of a machine ("全局"). Skills go
+ * into the target's folders, one per agent, each with a skills directory:
+ * <path>/<folder>/skills.
  */
 export interface Target {
   id: string;
@@ -119,16 +122,23 @@ export interface Target {
    */
   host: string;
   /**
-   * Path is the project directory. Unused for global targets, which
-   * live in the home directory.
+   * Path is the directory. On a host it may start with ~; the home
+   * directory is "~".
    */
   path: string;
+  /** Global marks the home directory of the machine. */
   global: boolean;
   /**
    * Mode is "link" (symlink to the hub's copy) or "copy". Remote targets
    * always copy.
    */
   mode: string;
+  /**
+   * Folders are the agents' folders of the target, relative to Path, such
+   * as ".agents", ".claude" or ".hermes/profiles/work". "." is Path itself,
+   * for skills kept in <path>/skills.
+   */
+  folders: string[];
 }
 
 /** TargetStatus is the result of scanning a target. */
@@ -158,7 +168,14 @@ export interface TriggerOverride {
 /** Hub is the service the frontend calls. */
 export const Hub = {
   /**
-   * AddHost adds the global skills of an SSH host, after checking that the
+   * AddFolder adds an agent's folder to a target, such as .pi. Its skills are
+   * in <folder>/skills; the folder is created on the first install.
+   */
+  addFolder(targetID: string, folder: string): Promise<void> {
+    return call("Hub.AddFolder", targetID, folder);
+  },
+  /**
+   * AddHost adds the home directory of an SSH host, after checking that the
    * host is reachable.
    */
   addHost(host: string): Promise<Target> {
@@ -173,12 +190,12 @@ export const Hub = {
     return call("Hub.AddSource", path);
   },
   /**
-   * Install installs the named skills into the chosen skills directories of a
-   * target. With none, each skill is refreshed in the directories it is
-   * already installed in.
+   * Install installs the named skills into the chosen folders of a target.
+   * With none, each skill is refreshed in the folders it is already
+   * installed in.
    */
-  install(targetID: string, names: string[], dirs: Dirs): Promise<void> {
-    return call("Hub.Install", targetID, names, dirs);
+  install(targetID: string, names: string[], folders: string[]): Promise<void> {
+    return call("Hub.Install", targetID, names, folders);
   },
   /** OpenPath opens a file or directory of this machine with its default app. */
   openPath(path: string): Promise<void> {
@@ -191,6 +208,13 @@ export const Hub = {
   /** ReadSkill returns the SKILL.md of a skill. */
   readSkill(name: string): Promise<string> {
     return call("Hub.ReadSkill", name);
+  },
+  /**
+   * RemoveFolder forgets a folder of a target. Its installed skills stay on
+   * disk.
+   */
+  removeFolder(targetID: string, folder: string): Promise<void> {
+    return call("Hub.RemoveFolder", targetID, folder);
   },
   /** RemoveSource unlinks a local folder. Nothing is deleted. */
   removeSource(id: string): Promise<void> {
@@ -261,9 +285,12 @@ export const Hub = {
   storeUpdate(names: string[], log: Channel<string>): Promise<void> {
     return call("Hub.StoreUpdate", names, log);
   },
-  /** Uninstall removes the named skills from a target. */
-  uninstall(targetID: string, names: string[]): Promise<void> {
-    return call("Hub.Uninstall", targetID, names);
+  /**
+   * Uninstall removes the named skills from the given folders of a target, or
+   * from all of them.
+   */
+  uninstall(targetID: string, names: string[], folders: string[]): Promise<void> {
+    return call("Hub.Uninstall", targetID, names, folders);
   },
   /** UpdateTarget changes a target's name and install mode. */
   updateTarget(t: Target): Promise<void> {

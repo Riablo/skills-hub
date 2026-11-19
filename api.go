@@ -91,10 +91,10 @@ func (h *Hub) ScanTarget(ctx context.Context, id string) TargetStatus {
 	return st
 }
 
-// Install installs the named skills into the chosen skills directories of a
-// target. With none, each skill is refreshed in the directories it is
-// already installed in.
-func (h *Hub) Install(ctx context.Context, targetID string, names []string, dirs Dirs) error {
+// Install installs the named skills into the chosen folders of a target.
+// With none, each skill is refreshed in the folders it is already
+// installed in.
+func (h *Hub) Install(ctx context.Context, targetID string, names []string, folders []string) error {
 	cfg, skills := h.snapshot()
 	t := cfg.target(targetID)
 	if t == nil {
@@ -114,38 +114,52 @@ func (h *Hub) Install(ctx context.Context, targetID string, names []string, dirs
 			return fmt.Errorf("技能 %q 不在仓库中", n)
 		}
 	}
-	if dirs.any() {
-		return installSkills(ctx, t, picked, dirs)
+	if len(folders) > 0 {
+		return installSkills(ctx, t, picked, folders)
 	}
 	items, err := scanTarget(ctx, t, skills)
 	if err != nil {
 		return err
 	}
-	byDirs := map[Dirs][]Skill{}
+	// Skills in the same folders go together.
+	var keys []string
+	byFolders := map[string][]Skill{}
+	where := map[string][]string{}
 	for _, s := range picked {
 		i := slices.IndexFunc(items, func(it Installed) bool { return it.Name == s.Name })
 		if i < 0 {
 			return fmt.Errorf("技能 %q 没有安装在这里", s.Name)
 		}
-		d := Dirs{items[i].Agents != "", items[i].Claude != "", items[i].Skills != ""}
-		byDirs[d] = append(byDirs[d], s)
+		var in []string
+		for _, f := range t.Folders {
+			if _, ok := items[i].Places[f]; ok {
+				in = append(in, f)
+			}
+		}
+		key := strings.Join(in, "\x00")
+		if _, ok := byFolders[key]; !ok {
+			keys = append(keys, key)
+			where[key] = in
+		}
+		byFolders[key] = append(byFolders[key], s)
 	}
-	for d, list := range byDirs {
-		if err := installSkills(ctx, t, list, d); err != nil {
+	for _, key := range keys {
+		if err := installSkills(ctx, t, byFolders[key], where[key]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// Uninstall removes the named skills from a target.
-func (h *Hub) Uninstall(ctx context.Context, targetID string, names []string) error {
+// Uninstall removes the named skills from the given folders of a target, or
+// from all of them.
+func (h *Hub) Uninstall(ctx context.Context, targetID string, names []string, folders []string) error {
 	cfg, skills := h.snapshot()
 	t := cfg.target(targetID)
 	if t == nil {
 		return errors.New("目标不存在")
 	}
-	return uninstallSkills(ctx, t, names, skills)
+	return uninstallSkills(ctx, t, names, skills, folders)
 }
 
 // AddProject adds a project directory, on this machine when host is empty.
@@ -154,7 +168,11 @@ func (h *Hub) AddProject(ctx context.Context, host, path, name string) (Target, 
 	if path == "" {
 		return Target{}, errors.New("请填写项目路径")
 	}
-	t := Target{ID: newID(), Name: name, Host: host, Path: path, Mode: "copy"}
+	t := Target{ID: newID(), Name: name, Host: host, Path: path, Mode: "copy", Folders: slices.Clone(defaultFolders)}
+	home, _ := os.UserHomeDir()
+	if p := strings.TrimRight(path, "/"); p == "~" || p == "" || host == "" && expandHome(p) == home {
+		return Target{}, errors.New("主目录就是「全局」，可以在全局下添加文件夹")
+	}
 	if host == "" {
 		t.Path = expandHome(path)
 		if st, err := os.Stat(t.Path); err != nil || !st.IsDir() {
@@ -172,8 +190,8 @@ func (h *Hub) AddProject(ctx context.Context, host, path, name string) (Target, 
 	}
 	err := h.update(func(cfg *Config) error {
 		for _, o := range cfg.Targets {
-			if !o.Global && o.Host == t.Host && o.Path == t.Path {
-				return errors.New("这个项目已经添加过了")
+			if o.Host == t.Host && samePath(o.Path, t.Path) {
+				return errors.New("这个文件夹已经添加过了")
 			}
 		}
 		cfg.Targets = append(cfg.Targets, t)
@@ -182,7 +200,7 @@ func (h *Hub) AddProject(ctx context.Context, host, path, name string) (Target, 
 	return t, err
 }
 
-// AddHost adds the global skills of an SSH host, after checking that the
+// AddHost adds the home directory of an SSH host, after checking that the
 // host is reachable.
 func (h *Hub) AddHost(ctx context.Context, host string) (Target, error) {
 	host = strings.TrimSpace(host)
@@ -194,17 +212,48 @@ func (h *Hub) AddHost(ctx context.Context, host string) (Target, error) {
 	if _, err := runScript(ctx, host, "true", nil); err != nil {
 		return Target{}, fmt.Errorf("无法连接 %s: %w", host, err)
 	}
-	t := Target{ID: newID(), Name: "全局", Host: host, Global: true, Mode: "copy"}
+	t := globalTarget(newID(), host, "copy")
 	err := h.update(func(cfg *Config) error {
-		for _, o := range cfg.Targets {
-			if o.Global && o.Host == host {
-				return errors.New("这台主机已经添加过了")
-			}
+		if cfg.global(host) != nil {
+			return errors.New("这台主机已经添加过了")
 		}
 		cfg.Targets = append(cfg.Targets, t)
 		return nil
 	})
 	return t, err
+}
+
+// AddFolder adds an agent's folder to a target, such as .pi. Its skills are
+// in <folder>/skills; the folder is created on the first install.
+func (h *Hub) AddFolder(targetID, folder string) error {
+	folder, err := cleanFolder(folder)
+	if err != nil {
+		return err
+	}
+	return h.update(func(cfg *Config) error {
+		t := cfg.target(targetID)
+		if t == nil {
+			return errors.New("目标不存在")
+		}
+		if slices.Contains(t.Folders, folder) {
+			return errors.New("这个文件夹已经添加过了")
+		}
+		t.Folders = append(t.Folders, folder)
+		return nil
+	})
+}
+
+// RemoveFolder forgets a folder of a target. Its installed skills stay on
+// disk.
+func (h *Hub) RemoveFolder(targetID, folder string) error {
+	return h.update(func(cfg *Config) error {
+		t := cfg.target(targetID)
+		if t == nil {
+			return errors.New("目标不存在")
+		}
+		t.Folders = slices.DeleteFunc(slices.Clone(t.Folders), func(f string) bool { return f == folder })
+		return nil
+	})
 }
 
 // UpdateTarget changes a target's name and install mode.
@@ -230,10 +279,10 @@ func (h *Hub) UpdateTarget(t Target) error {
 
 // RemoveTarget forgets a target. Its installed skills stay on disk.
 func (h *Hub) RemoveTarget(id string) error {
-	if id == localGlobalID {
-		return errors.New("本机全局不能移除")
-	}
 	return h.update(func(cfg *Config) error {
+		if t := cfg.target(id); t != nil && t.Global && t.Host == "" {
+			return errors.New("本机的全局不能移除")
+		}
 		out := cfg.Targets[:0]
 		for _, t := range cfg.Targets {
 			if t.ID != id {
@@ -560,7 +609,7 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, copies bool, log 
 	store := h.cfg.StorePath
 	h.mu.Unlock()
 	for _, n := range names {
-		if rmErr := os.RemoveAll(filepath.Join(store, agentsSub, n)); rmErr != nil && err == nil {
+		if rmErr := os.RemoveAll(filepath.Join(store, ".agents", "skills", n)); rmErr != nil && err == nil {
 			err = rmErr
 		}
 	}
@@ -570,7 +619,7 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, copies bool, log 
 		if t == nil {
 			continue
 		}
-		if rmErr := uninstallSkills(ctx, t, list, skills); rmErr != nil {
+		if rmErr := uninstallSkills(ctx, t, list, skills, nil); rmErr != nil {
 			log.Send(fmt.Sprintf("从「%s」删除失败: %v", targetLabel(t), rmErr))
 			if err == nil {
 				err = rmErr
@@ -589,6 +638,17 @@ func (h *Hub) StoreRemove(ctx context.Context, names []string, copies bool, log 
 		})
 	}
 	return err
+}
+
+// hasCopy reports whether a skill is installed in a target as a copy,
+// rather than as links to the hub's.
+func hasCopy(it Installed) bool {
+	for _, p := range it.Places {
+		if p.Kind != "link" {
+			return true
+		}
+	}
+	return false
 }
 
 func targetLabel(t *Target) string {
@@ -635,7 +695,7 @@ func (h *Hub) installedIn(ctx context.Context, names []string, copies bool, log 
 			if !inStore[it.Name] || it.State == "conflict" {
 				continue
 			}
-			if isCopy := it.Agents == "copy" || it.Claude == "copy" || it.Skills == "copy"; !isCopy || copies {
+			if !hasCopy(it) || copies {
 				out[t.ID] = append(out[t.ID], it.Name)
 			}
 		}

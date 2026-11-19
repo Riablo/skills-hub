@@ -9,42 +9,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-const (
-	agentsSub = ".agents/skills"
-	claudeSub = ".claude/skills"
-	// skillsSub is the target's own skills directory: Hermes Agent reads
-	// the skills of a profile from <profile>/skills (~/.hermes/skills,
-	// ~/.hermes/profiles/<name>/skills).
-	skillsSub = "skills"
-)
-
-// Dirs picks the skills directories of a target an install goes into.
-type Dirs struct {
-	Agents bool `json:"agents"`
-	Claude bool `json:"claude"`
-	Skills bool `json:"skills"`
-}
-
-func (d Dirs) any() bool { return d.Agents || d.Claude || d.Skills }
-
-// subdirs lists the skills directories of a target. The home directory's
-// skills folder belongs to no agent.
-func subdirs(t *Target) []string {
-	if t.Global {
-		return []string{agentsSub, claudeSub}
-	}
-	return []string{agentsSub, claudeSub, skillsSub}
-}
-
-// Installed describes one skill directory found in a target.
-type Installed struct {
-	Name string `json:"name"`
+// Place is a skill as found in one folder of a target.
+type Place struct {
+	// Kind is "link", "copy", or "alias" for .claude's relative link to
+	// the copy in .agents.
+	Kind string `json:"kind"`
 	// State is how the entry relates to the hub's skill of that name:
 	//   linked    a symlink to the hub's skill, always current
 	//   synced    a copy with the same contents
@@ -52,12 +28,18 @@ type Installed struct {
 	//   conflict  the name is a hub skill's, but the entry links elsewhere
 	//   foreign   the hub has no skill of that name
 	State string `json:"state"`
-	// Agents, Claude and Skills tell what sits in each skills directory:
-	// "", "link", "copy", or "alias" for .claude's relative link to .agents.
-	Agents string `json:"agents"`
-	Claude string `json:"claude"`
-	Skills string `json:"skills"`
 	// LinkTo is where a symlink points.
+	LinkTo string `json:"linkTo"`
+}
+
+// Installed describes one skill found in a target, in one or more folders.
+type Installed struct {
+	Name string `json:"name"`
+	// State sums up the places: the worst of them.
+	State string `json:"state"`
+	// Places are the folders holding the skill.
+	Places map[string]Place `json:"places"`
+	// LinkTo is where a symlink of it points, for skills from elsewhere.
 	LinkTo string `json:"linkTo"`
 	// Trigger is "auto", "manual" or "mixed", read from the installed
 	// files: whether agents may load the skill on their own (see trigger.go).
@@ -151,10 +133,6 @@ func runScript(ctx context.Context, host, script string, stdin io.Reader) (strin
 
 // localBase is the directory of a target on this machine.
 func localBase(t *Target) string {
-	if t.Global {
-		home, _ := os.UserHomeDir()
-		return home
-	}
 	return expandHome(t.Path)
 }
 
@@ -166,7 +144,7 @@ func shellBase(t *Target) string {
 	}
 	p := strings.TrimSpace(t.Path)
 	switch {
-	case t.Global || p == "~":
+	case p == "~":
 		return `"$HOME"`
 	case strings.HasPrefix(p, "~/"):
 		return `"$HOME"/` + shq(strings.TrimPrefix(p, "~/"))
@@ -174,16 +152,31 @@ func shellBase(t *Target) string {
 	return shq(p)
 }
 
-// scanScript prints one line per entry of the target's skills directories:
-// directory, name, kind (link or dir), the link's destination or the
-// directory's content hash, and how Claude Code and Codex trigger the skill.
-// The hash matches hashDir, the triggers readTrigger. Directories without a
-// SKILL.md, such as Hermes's category folders, are not skills.
+// shellWords quotes each item for a shell.
+func shellWords(list []string) string {
+	var out []string
+	for _, s := range list {
+		out = append(out, shq(s))
+	}
+	return strings.Join(out, " ")
+}
+
+// aliasLink is the relative link .claude/skills/<name> holds to the copy
+// in .agents/skills/<name> of the same target.
+func aliasLink(name string) string { return "../../.agents/skills/" + name }
+
+// scanScript prints one line per entry of the skills directories of the
+// folders given as arguments: folder, name, kind (link or dir), the link's
+// destination or the directory's content hash, how Claude Code and Codex
+// trigger the skill, and for an alias of .agents/skills the content hash of
+// what it points to. The hash matches hashDir, the triggers readTrigger.
+// Directories without a SKILL.md, such as Hermes's category folders, are not
+// skills.
 const scanScript = `
 [ -d "$B" ] || { echo "目录不存在: $B" >&2; exit 1; }
 H=sha256sum; command -v sha256sum >/dev/null 2>&1 || H="shasum -a 256"
-for sub in $S; do
-  d="$B/$sub"
+for sub in "$@"; do
+  d="$B/$sub/skills"
   [ -d "$d" ] || continue
   for e in "$d"/* "$d"/.[!.]*; do
     n=${e##*/}
@@ -192,10 +185,12 @@ for sub in $S; do
     awk 'NR==1{if($0!~/^---[ \t\r]*$/)exit;next} /^---[ \t\r]*$/{exit} /^disable-model-invocation:[ \t]*.?[Tt][Rr][Uu][Ee]/{f=1;exit} END{exit !f}' "$e/SKILL.md" 2>/dev/null && c=manual
     grep -Eiq '^[ 	]+allow_implicit_invocation:[ 	]*.?false' "$e/agents/openai.yaml" 2>/dev/null && x=manual
     if [ -L "$e" ]; then
-      printf '%s\t%s\tlink\t%s\t%s\t%s\n' "$sub" "$n" "$(readlink "$e")" "$c" "$x"
+      l=$(readlink "$e"); h=-
+      [ "$l" = "../../.agents/skills/$n" ] && [ -d "$e" ] && h=$(cd "$e" && find . -name .git -prune -o -type f ! -name .DS_Store -print0 | LC_ALL=C sort -z | xargs -0 $H | $H | cut -d' ' -f1)
+      printf '%s\t%s\tlink\t%s\t%s\t%s\t%s\n' "$sub" "$n" "$l" "$c" "$x" "$h"
     elif [ -d "$e" ]; then
       h=$(cd "$e" && find . -name .git -prune -o -type f ! -name .DS_Store -print0 | LC_ALL=C sort -z | xargs -0 $H | $H | cut -d' ' -f1)
-      printf '%s\t%s\tdir\t%s\t%s\t%s\n' "$sub" "$n" "$h" "$c" "$x"
+      printf '%s\t%s\tdir\t%s\t%s\t%s\t-\n' "$sub" "$n" "$h" "$c" "$x"
     fi
   done
 done
@@ -205,22 +200,40 @@ type entry struct {
 	kind    string // "link" or "dir"
 	value   string // link destination or content hash
 	trigger string // "auto", "manual" or "mixed"
+	hash    string // for an alias, the content hash of its destination
 }
 
 func scanTarget(ctx context.Context, t *Target, skills []Skill) ([]Installed, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	out, err := runScript(ctx, t.Host, "B="+shellBase(t)+"\nS='"+strings.Join(subdirs(t), " ")+"'\n"+scanScript, nil)
+	items := []Installed{}
+	if len(t.Folders) == 0 {
+		return items, nil
+	}
+	script := "set -- " + shellWords(t.Folders) + "\nB=" + shellBase(t) + "\n" + scanScript
+	out, err := runScript(ctx, t.Host, script, nil)
 	if err != nil {
 		return nil, err
 	}
-	found := map[string]map[string]entry{agentsSub: {}, claudeSub: {}, skillsSub: {}}
+	found := map[string]map[string]entry{} // by name, then folder
+	var order []string
 	for _, line := range strings.Split(out, "\n") {
 		f := strings.Split(line, "\t")
-		if len(f) != 6 || found[f[0]] == nil {
+		if len(f) != 7 || !slices.Contains(t.Folders, f[0]) {
 			continue
 		}
-		found[f[0]][f[1]] = entry{f[2], f[3], combineTrigger(f[4], f[5])}
+		folder, name := f[0], f[1]
+		e := entry{f[2], f[3], combineTrigger(f[4], f[5]), f[6]}
+		// A project's own skills folder, linked as a source, holds the
+		// skills themselves rather than installs of them.
+		if folder == "." && t.Host == "" && e.kind == "dir" && isSource(filepath.Join(localBase(t), "skills", name), skills) {
+			continue
+		}
+		if found[name] == nil {
+			found[name] = map[string]entry{}
+			order = append(order, name)
+		}
+		found[name][folder] = e
 	}
 
 	byName := map[string]*Skill{}
@@ -229,114 +242,61 @@ func scanTarget(ctx context.Context, t *Target, skills []Skill) ([]Installed, er
 			byName[skills[i].Name] = &skills[i]
 		}
 	}
-	// A project's own skills folder, linked as a source, holds the skills
-	// themselves rather than installs of them.
-	if t.Host == "" {
-		for name, e := range found[skillsSub] {
-			if e.kind == "dir" && isSource(filepath.Join(localBase(t), skillsSub, name), skills) {
-				delete(found[skillsSub], name)
-			}
-		}
-	}
-	names := map[string]bool{}
-	for _, m := range found {
-		for n := range m {
-			names[n] = true
-		}
-	}
-
-	items := []Installed{}
-	for name := range names {
-		it := Installed{Name: name}
+	for _, name := range order {
 		skill := byName[name]
-		a, hasA := found[agentsSub][name]
-		c, hasC := found[claudeSub][name]
-		p, hasP := found[skillsSub][name]
-
-		// state of one entry against the hub's skill
-		state := func(sub string, e entry) string {
-			if e.kind == "dir" {
-				if e.value == skill.Hash {
-					return "synced"
-				}
-				return "outdated"
-			}
-			if t.Host == "" {
-				real, err1 := filepath.EvalSymlinks(filepath.Join(localBase(t), sub, name))
-				want, err2 := filepath.EvalSymlinks(skill.Path)
-				if err1 == nil && err2 == nil && real == want {
-					return "linked"
-				}
-			}
-			return "conflict"
-		}
-		kindOf := func(e entry) string {
-			if e.kind == "link" {
-				return "link"
-			}
-			return "copy"
-		}
-
-		switch {
-		case hasA:
-			it.Trigger = a.trigger
-		case hasC:
-			it.Trigger = c.trigger
-		default:
-			it.Trigger = p.trigger
-		}
-
+		it := Installed{Name: name, Places: map[string]Place{}}
 		var states []string
-		if hasA {
-			it.Agents = kindOf(a)
-			if a.kind == "link" {
-				it.LinkTo = a.value
+		for _, folder := range t.Folders {
+			e, ok := found[name][folder]
+			if !ok {
+				continue
 			}
-			if skill != nil {
-				states = append(states, state(agentsSub, a))
+			if it.Trigger == "" {
+				it.Trigger = e.trigger
 			}
-		}
-		if hasC {
-			it.Claude = kindOf(c)
-			if c.kind == "link" && c.value == "../../"+agentsSub+"/"+name {
-				it.Claude = "alias"
-				if !hasA {
-					states = append(states, "outdated") // dangling
+			p := Place{Kind: "copy"}
+			switch {
+			case e.kind == "dir":
+				p.State = "outdated"
+				if skill != nil && e.value == skill.Hash {
+					p.State = "synced"
 				}
-			} else {
-				if c.kind == "link" && it.LinkTo == "" {
-					it.LinkTo = c.value
+			case e.value == aliasLink(name) && folder == ".claude":
+				p.Kind = "alias"
+				p.State = "outdated" // also when dangling
+				if skill != nil && e.hash == skill.Hash {
+					p.State = "synced"
 				}
-				if skill != nil {
-					states = append(states, state(claudeSub, c))
+			default:
+				p.Kind, p.LinkTo, p.State = "link", e.value, "conflict"
+				if it.LinkTo == "" {
+					it.LinkTo = e.value
+				}
+				if skill != nil && t.Host == "" && sameDir(filepath.Join(localBase(t), skillsDir(folder), name), skill.Path) {
+					p.State = "linked"
 				}
 			}
-		}
-		if hasP {
-			it.Skills = kindOf(p)
-			if p.kind == "link" && it.LinkTo == "" {
-				it.LinkTo = p.value
+			if skill == nil {
+				p.State = "foreign"
 			}
-			if skill != nil {
-				states = append(states, state(skillsSub, p))
-			}
+			states = append(states, p.State)
+			it.Places[folder] = p
 		}
-		switch {
-		case skill == nil:
-			it.State = "foreign"
-		case contains(states, "conflict"):
-			it.State = "conflict"
-		case contains(states, "outdated"):
-			it.State = "outdated"
-		case contains(states, "synced"):
-			it.State = "synced"
-		default:
-			it.State = "linked"
-		}
+		it.State = worst(states)
 		items = append(items, it)
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 	return items, nil
+}
+
+// worst sums up the states of a skill's places.
+func worst(states []string) string {
+	for _, s := range []string{"foreign", "conflict", "outdated", "synced"} {
+		if contains(states, s) {
+			return s
+		}
+	}
+	return "linked"
 }
 
 func contains(list []string, s string) bool {
@@ -366,25 +326,43 @@ func isSource(dir string, skills []Skill) bool {
 	return false
 }
 
-// installSkills puts the skills into the chosen skills directories of the
-// target, replacing entries of the same names.
-func installSkills(ctx context.Context, t *Target, skills []Skill, d Dirs) error {
-	if t.Global {
-		d.Skills = false
+// installOrder puts .agents first: a copy in .claude links to the one in
+// .agents when both are chosen.
+func installOrder(folders []string) []string {
+	out := slices.Clone(folders)
+	sort.SliceStable(out, func(i, j int) bool { return out[i] == ".agents" && out[j] != ".agents" })
+	return out
+}
+
+// checkFolders makes sure the folders are the target's.
+func checkFolders(t *Target, folders []string) error {
+	if len(folders) == 0 {
+		return errors.New("没有选择要安装到的文件夹")
 	}
-	if !d.any() {
-		if t.Global {
-			return errors.New("全局只能安装到 .agents/skills 或 .claude/skills")
+	for _, f := range folders {
+		if !slices.Contains(t.Folders, f) {
+			return fmt.Errorf("「%s」没有文件夹 %s", t.Name, f)
 		}
-		return errors.New("没有选择要安装到的 skills 目录")
+	}
+	return nil
+}
+
+// installSkills puts the skills into the skills directories of the chosen
+// folders of the target, replacing entries of the same names.
+func installSkills(ctx context.Context, t *Target, skills []Skill, folders []string) error {
+	if err := checkFolders(t, folders); err != nil {
+		return err
 	}
 	for _, s := range skills {
 		if !validName(s.Name) {
 			return fmt.Errorf("无效的技能名 %q", s.Name)
 		}
 	}
+	folders = installOrder(folders)
+	alias := t.Mode != "link" || t.Host != ""
+	alias = alias && slices.Contains(folders, ".agents") && slices.Contains(folders, ".claude")
 	if t.Host != "" {
-		return installRemote(ctx, t, skills, d)
+		return installRemote(ctx, t, skills, folders, alias)
 	}
 
 	base := localBase(t)
@@ -393,8 +371,8 @@ func installSkills(ctx context.Context, t *Target, skills []Skill, d Dirs) error
 	}
 	// place puts one skill at dst by fn, unless dst already is the skill
 	// itself (a linked folder that lives inside the target).
-	place := func(s Skill, sub string, fn func(dst string) error) error {
-		dir := filepath.Join(base, sub)
+	place := func(s Skill, folder string, fn func(dst string) error) error {
+		dir := filepath.Join(base, filepath.FromSlash(skillsDir(folder)))
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -414,72 +392,47 @@ func installSkills(ctx context.Context, t *Target, skills []Skill, d Dirs) error
 			return os.Symlink(to, dst)
 		}
 	}
-
 	for _, s := range skills {
-		var err error
-		if t.Mode == "link" {
-			if d.Agents {
-				err = place(s, agentsSub, link(s.Path))
-			}
-			if err == nil && d.Claude {
-				err = place(s, claudeSub, link(s.Path))
-			}
-		} else {
-			cp := func(dst string) error { return copySkill(s.Path, dst) }
+		for _, folder := range folders {
+			var err error
 			switch {
-			case d.Agents && d.Claude:
-				if err = place(s, agentsSub, cp); err == nil {
-					err = place(s, claudeSub, link(filepath.Join("..", "..", agentsSub, s.Name)))
-				}
-			case d.Agents:
-				err = place(s, agentsSub, cp)
-			case d.Claude:
-				err = place(s, claudeSub, cp)
+			case t.Mode == "link":
+				err = place(s, folder, link(s.Path))
+			case alias && folder == ".claude":
+				err = place(s, folder, link(aliasLink(s.Name)))
+			default:
+				// Its own copy: Hermes refuses skill files that resolve
+				// outside its skills directories.
+				err = place(s, folder, func(dst string) error { return copySkill(s.Path, dst) })
 			}
-		}
-		// Its own copy or link: Hermes refuses skill files that resolve
-		// outside its skills directories.
-		if err == nil && d.Skills {
-			if t.Mode == "link" {
-				err = place(s, skillsSub, link(s.Path))
-			} else {
-				err = place(s, skillsSub, func(dst string) error { return copySkill(s.Path, dst) })
+			if err != nil {
+				return fmt.Errorf("%s: %w", s.Name, err)
 			}
-		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", s.Name, err)
 		}
 	}
 	return nil
 }
 
-func installRemote(ctx context.Context, t *Target, skills []Skill, d Dirs) error {
+func installRemote(ctx context.Context, t *Target, skills []Skill, folders []string, alias bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
 	var names []string
 	for _, s := range skills {
-		names = append(names, shq(s.Name))
+		names = append(names, s.Name)
 	}
-	list := strings.Join(names, " ")
-	primary := agentsSub
-	switch {
-	case !d.Agents && d.Claude:
-		primary = claudeSub
-	case !d.Agents:
-		primary = skillsSub
-	}
+	list := shellWords(names)
 	script := "set -e\nB=" + shellBase(t) + "\n" +
 		`[ -d "$B" ] || { echo "目录不存在: $B" >&2; exit 1; }` + "\n" +
-		`P="$B/` + primary + `"; mkdir -p "$P"; cd "$P"` + "\n" +
-		"rm -rf -- " + list + "\ntar -xf -\n"
-	if d.Agents && d.Claude {
-		script += `C="$B/` + claudeSub + `"; mkdir -p "$C"` + "\n" +
-			"for n in " + list + `; do rm -rf -- "$C/$n"; ln -s "../../` + agentsSub + `/$n" "$C/$n"; done` + "\n"
-	}
-	if d.Skills && primary != skillsSub {
-		script += `S="$B/` + skillsSub + `"; mkdir -p "$S"` + "\n" +
-			"for n in " + list + `; do rm -rf -- "$S/$n"; cp -R "$P/$n" "$S/$n"; done` + "\n"
+		`T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; (cd "$T" && tar -xf -)` + "\n"
+	for _, f := range folders {
+		script += `D="$B"/` + shq(skillsDir(f)) + `; mkdir -p "$D"` + "\n" +
+			"for n in " + list + `; do rm -rf -- "$D/$n"; `
+		if alias && f == ".claude" {
+			script += `ln -s "../../.agents/skills/$n" "$D/$n"; done` + "\n"
+		} else {
+			script += `cp -R "$T/$n" "$D/$n"; done` + "\n"
+		}
 	}
 
 	pr, pw := io.Pipe()
@@ -489,23 +442,32 @@ func installRemote(ctx context.Context, t *Target, skills []Skill, d Dirs) error
 	return err
 }
 
-// uninstallSkills removes the named entries from all skills directories of
-// the target. Symlinks are removed, never followed. A directory that is the
-// hub's own source of a skill is refused, except in a project's skills
-// folder, where it is the project's own skill and is left alone.
-func uninstallSkills(ctx context.Context, t *Target, names []string, skills []Skill) error {
+// uninstallSkills removes the named entries from the given folders of the
+// target, or from all of them. Symlinks are removed, never followed. A
+// directory that is the hub's own source of a skill is refused, except in a
+// project's own skills folder, where it is the project's own skill and is
+// left alone.
+func uninstallSkills(ctx context.Context, t *Target, names []string, skills []Skill, folders []string) error {
 	for _, n := range names {
 		if !validName(n) {
 			return fmt.Errorf("无效的技能名 %q", n)
 		}
 	}
+	if len(folders) == 0 {
+		folders = t.Folders
+	}
+	for _, f := range folders {
+		if !slices.Contains(t.Folders, f) {
+			return fmt.Errorf("「%s」没有文件夹 %s", t.Name, f)
+		}
+	}
 	if t.Host == "" {
 		base := localBase(t)
 		for _, n := range names {
-			for _, sub := range subdirs(t) {
-				p := filepath.Join(base, sub, n)
+			for _, f := range folders {
+				p := filepath.Join(base, filepath.FromSlash(skillsDir(f)), n)
 				if st, err := os.Lstat(p); err == nil && st.IsDir() && isSource(p, skills) {
-					if sub == skillsSub {
+					if f == "." {
 						continue
 					}
 					return fmt.Errorf("%s 是技能的源目录，不能在这里删除", p)
@@ -521,8 +483,8 @@ func uninstallSkills(ctx context.Context, t *Target, names []string, skills []Sk
 	defer cancel()
 	script := "set -e\nB=" + shellBase(t) + "\n"
 	for _, n := range names {
-		for _, sub := range subdirs(t) {
-			script += `rm -rf -- "$B/` + sub + `"/` + shq(n) + "\n"
+		for _, f := range folders {
+			script += `rm -rf -- "$B"/` + shq(skillsDir(f)+"/"+n) + "\n"
 		}
 	}
 	_, err := runScript(ctx, t.Host, script, nil)
